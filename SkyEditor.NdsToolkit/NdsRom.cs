@@ -108,7 +108,12 @@ namespace SkyEditor.NdsToolkit
         /// <param name="fileSystem">File system containing <paramref name="directory"/>. If you want your OS's file system, use <see cref="LoadFromDirectory(string)"/> instead.</param>
         public static NdsRom LoadFromDirectory(string directory, IFileSystem fileSystem)
         {
-            return new NdsRom(null, false, directory, fileSystem, false);
+            var rom = new NdsRom(null, false, directory, fileSystem, false);
+            if (rom.FileSystem.FileExists("/header.bin"))
+            {
+                rom.Header = new NdsHeader(new BinaryFile(rom.FileSystem.ReadAllBytes("/header.bin")));
+            }
+            return rom;
         }
 
         /// <summary>
@@ -254,9 +259,17 @@ namespace SkyEditor.NdsToolkit
         /// Builds a new ROM based on current ROM data and any changes made with <see cref="FileSystem"/>.
         /// </summary>
         /// <param name="filename">Filename of the new ROM</param>
-        /// <param name="provider">The file system to contain the new ROM. Use <see cref="Save(string)"/> if you want your OS's file system.</param>
-        public async Task Save(string filename, IFileSystem provider)
+        /// <param name="provider">The file system to contain the new ROM. Use <see cref="Save(string, ProgressReportToken?)"/> if you want your OS's file system.</param>
+        /// <param name="progressReportToken">Optional token for reporting save progress.</param>
+        public async Task Save(string filename, IFileSystem provider, ProgressReportToken? progressReportToken = null)
         {
+            if (progressReportToken != null)
+            {
+                progressReportToken.IsIndeterminate = false;
+                progressReportToken.IsCompleted = false;
+                progressReportToken.Progress = 0;
+                progressReportToken.Message = "Reading ROM files...";
+            }
             var overlay9Alloc = new ConcurrentDictionary<int, byte[]>();
             var overlay7Alloc = new ConcurrentDictionary<int, byte[]>();
             var filesAlloc = new ConcurrentDictionary<int, byte[]>();
@@ -306,6 +319,7 @@ namespace SkyEditor.NdsToolkit
             var overlay9Max = overlay9.Keys.Count > 0 ? overlay9.Keys.Max() : 0;
             var overlay7Max = overlay7.Keys.Count > 0 ? overlay7.Keys.Max() : 0;
             var files = FileSystem.GetFiles("/data", "*", false);
+            var filesRead = 0;
             var filesFor = new AsyncFor();
             await filesFor.RunFor(i =>
             {
@@ -314,9 +328,20 @@ namespace SkyEditor.NdsToolkit
                 filesAlloc[fileID] = data;
                 fileNames[files[i]] = fileID;
 
+                if (progressReportToken != null && files.Length > 0)
+                {
+                    var count = Interlocked.Increment(ref filesRead);
+                    progressReportToken.Progress = 0.05f + 0.40f * ((float)count / files.Length);
+                }
+
             }, 0, files.Length - 1);
             // - FNT
             var fntSection = EncodeFNT("/data", fileNames);
+            if (progressReportToken != null)
+            {
+                progressReportToken.Progress = 0.50f;
+                progressReportToken.Message = "Building ROM...";
+            }
 
             // Calculate total file size
             var totalFileSize = 0x4000; // Header size
@@ -434,7 +459,16 @@ namespace SkyEditor.NdsToolkit
             // Write Files
             if (filesAlloc.Any())
             {
-                nextFileOffset = await WriteFATFiles(newData, filesAlloc, filesAlloc.Keys.Min(), nextFileOffset, fat);
+                var totalWriteFiles = filesAlloc.Count;
+                var writtenFiles = 0;
+                nextFileOffset = await WriteFATFiles(newData, filesAlloc, filesAlloc.Keys.Min(), nextFileOffset, fat, () =>
+                {
+                    if (progressReportToken != null && totalWriteFiles > 0)
+                    {
+                        writtenFiles++;
+                        progressReportToken.Progress = 0.50f + 0.40f * ((float)writtenFiles / totalWriteFiles);
+                    }
+                });
             }
 
             // Write the actual fat
@@ -443,16 +477,29 @@ namespace SkyEditor.NdsToolkit
             // Write the updated header
             await newData.WriteAsync(0, headerData.ReadArray());
 
+            if (progressReportToken != null)
+            {
+                progressReportToken.Progress = 0.90f;
+                progressReportToken.Message = "Writing ROM file...";
+            }
+
             provider.WriteAllBytes(filename, await newData.ReadArrayAsync());
+
+            if (progressReportToken != null)
+            {
+                progressReportToken.Progress = 1.0f;
+                progressReportToken.IsCompleted = true;
+            }
         }
 
         /// <summary>
         /// Builds a new ROM based on current ROM data and any changes made with <see cref="FileSystem"/>.
         /// </summary>
         /// <param name="filename">Filename of the new ROM</param>
-        public async Task Save(string filename)
+        /// <param name="progressReportToken">Optional token for reporting save progress.</param>
+        public async Task Save(string filename, ProgressReportToken? progressReportToken = null)
         {
-            await Save(filename, PhysicalFileSystem.Instance).ConfigureAwait(false);
+            await Save(filename, PhysicalFileSystem.Instance, progressReportToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -888,7 +935,7 @@ namespace SkyEditor.NdsToolkit
         /// <param name="nextFileOffset">Offset to write the data to</param>
         /// <param name="fat">The raw file allocation table. This will be updated as files are written</param>
         /// <returns>The updated next file offset</returns>
-        private async Task<int> WriteFATFiles(IWriteOnlyBinaryDataAccessor data, ConcurrentDictionary<int, byte[]> filesAlloc, int fileIdStart, int nextFileOffset, List<byte> fat)
+        private async Task<int> WriteFATFiles(IWriteOnlyBinaryDataAccessor data, ConcurrentDictionary<int, byte[]> filesAlloc, int fileIdStart, int nextFileOffset, List<byte> fat, Action? onFileWritten = null)
         {
             for (int i = fileIdStart; i <= filesAlloc.Keys.Max(); i += 1)
             {
@@ -902,6 +949,7 @@ namespace SkyEditor.NdsToolkit
                     fat.AddRange(BitConverter.GetBytes(nextFileOffset)); // File start index
                     fat.AddRange(BitConverter.GetBytes(nextFileOffset + fileData.Length)); // File end index
                     nextFileOffset += fileData.Length + paddingLength;
+                    onFileWritten?.Invoke();
                 }
                 else
                 {
