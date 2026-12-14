@@ -28,7 +28,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
         {
             get
             {
-                return reader.ReadString(0, 12, Encoding.ASCII);
+                return reader.ReadNullTerminatedString(0, 12, Encoding.ASCII);
             }
             set
             {
@@ -45,7 +45,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
         {
             get
             {
-                return reader.ReadString(12, 4, Encoding.ASCII);
+                return reader.ReadNullTerminatedString(12, 4, Encoding.ASCII);
             }
             set
             {
@@ -62,7 +62,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
         {
             get
             {
-                return reader.ReadString(16, 2, Encoding.ASCII);
+                return reader.ReadNullTerminatedString(16, 2, Encoding.ASCII);
             }
             set
             {

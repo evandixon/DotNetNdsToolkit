@@ -10,7 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="SkyEditor.IO" Version="5.1.19" />
+    <PackageReference Include="SkyEditor.IO" Version="5.1.23" />
     <PackageReference Include="SkyEditor.Utilities.AsyncFor" Version="5.0.0" />
   </ItemGroup>
 

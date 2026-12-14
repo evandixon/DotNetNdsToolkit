@@ -700,7 +700,7 @@ namespace SkyEditor.NdsToolkit
                 if (length > 128)
                 {
                     // Directory
-                    var name = await RawData.ReadStringAsync(offset + 1, length & 0x7F, Encoding.ASCII);
+                    var name = await RawData.ReadNullTerminatedStringAsync(offset + 1, length & 0x7F, Encoding.ASCII);
                     var subDirID = await RawData.ReadUInt16Async(offset + 1 + (length & 0x7F));
                     subTables.Add(new FNTSubTable { Length = length, Name = name, SubDirectoryID = subDirID });
                     offset += (length & 0x7F) + 1 + 2;
@@ -708,7 +708,7 @@ namespace SkyEditor.NdsToolkit
                 else if (length < 128)
                 {
                     // File
-                    var name = await RawData.ReadStringAsync(offset + 1, length, Encoding.ASCII);
+                    var name = await RawData.ReadNullTerminatedStringAsync(offset + 1, length, Encoding.ASCII);
                     subTables.Add(new FNTSubTable { Length = length, Name = name, ParentFileID = parentFileID });
                     parentFileID += 1;
                     offset += length + 1;
