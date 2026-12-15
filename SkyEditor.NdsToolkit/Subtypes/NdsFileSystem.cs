@@ -120,7 +120,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
             }
             else
             {
-                return Path.Combine(this.WorkingDirectory, path);
+                return Path.Combine(this.WorkingDirectory, fixedPath).Replace('\\', '/');
             }
         }
 
@@ -357,7 +357,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
                         {
                             if (searchPatternRegex.IsMatch(Path.GetFileName(item)))
                             {
-                                var overlayPath = "/" + GetRelativePath(item, this.virtualPath);
+                                var overlayPath = "/" + GetRelativePath(this.virtualPath, item);
                                 if (!BlacklistedPaths.Contains(overlayPath) && !output.Contains(overlayPath))
                                 {
                                     output.Add(overlayPath);
@@ -388,7 +388,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
                         {
                             if (searchPatternRegex.IsMatch(Path.GetFileName(item)))
                             {
-                                var overlayPath = "/" + GetRelativePath(item, this.virtualPath);
+                                var overlayPath = "/" + GetRelativePath(this.virtualPath, item);
                                 if (!BlacklistedPaths.Contains(overlayPath) && !output.Contains(overlayPath))
                                 {
                                     output.Add(overlayPath);
@@ -474,7 +474,8 @@ namespace SkyEditor.NdsToolkit.Subtypes
 
                         if (currentEntry != null && currentEntry.IsDirectory)
                         {
-                            output.AddRange(currentEntry.Children.Where(x => x.IsDirectory).Select(x => path + "/" + x.Name));
+                            var normalizedPath = path.TrimEnd('/');
+                            output.AddRange(currentEntry.Children.Where(x => x.IsDirectory).Select(x => normalizedPath + "/" + x.Name));
                         }
 
                         // Apply shadowed files
@@ -499,7 +500,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
             }
             if (!topDirectoryOnly)
             {
-                foreach (var item in output)
+                foreach (var item in output.ToArray())
                 {
                     output.AddRange(this.GetDirectories(item, topDirectoryOnly));
                 }
@@ -720,7 +721,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
         private static string GetRelativePath(string relativeTo, string path)
         {
 #if NET10_0_OR_GREATER
-            return Path.GetRelativePath(relativeTo, path);
+            return Path.GetRelativePath(relativeTo, path).Replace('\\', '/');
 #else
             relativeTo = Path.GetFullPath(relativeTo);
             path = Path.GetFullPath(path);
@@ -730,7 +731,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
             var toUri = new Uri(path);
             var relativeUri = fromUri.MakeRelativeUri(toUri);
             return Uri.UnescapeDataString(relativeUri.ToString())
-                .Replace('/', Path.DirectorySeparatorChar);
+                .Replace('\\', '/');
 #endif
         }
 

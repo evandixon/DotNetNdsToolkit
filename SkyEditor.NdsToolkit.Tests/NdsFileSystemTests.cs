@@ -1,0 +1,133 @@
+using Microsoft.VisualStudio.TestTools.UnitTesting;
+using SkyEditor.IO.FileSystem;
+using SkyEditor.NdsToolkit.Subtypes;
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+
+namespace SkyEditor.NdsToolkit.Tests
+{
+    [TestClass]
+    public class NdsFileSystemTests
+    {
+        public const string TestCategory = "NDS FileSystem";
+
+        private static async Task<byte[]> CreateMinimalNdsRomBytesAsync()
+        {
+            var sourceDir = Path.Combine(Path.GetTempPath(), "SkyEditor.NdsToolkit.Tests", Guid.NewGuid().ToString());
+            Directory.CreateDirectory(Path.Combine(sourceDir, "data", "sub"));
+            Directory.CreateDirectory(Path.Combine(sourceDir, "overlay"));
+            try
+            {
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "header.bin"), new byte[NdsHeader.HeaderLength]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "arm9.bin"), new byte[0x20]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "arm7.bin"), new byte[0x20]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y9.bin"), new byte[32]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y7.bin"), []);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "banner.bin"), new byte[0x840]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "overlay", "overlay_0000.bin"), [0, 1, 2, 3]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "data", "sub", "test.bin"), [1, 2, 3, 4]);
+
+                using var rom = NdsRom.LoadFromDirectory(sourceDir);
+                var memFs = new InMemoryFileSystem();
+                await rom.Save("/test.nds", memFs);
+                return memFs.ReadAllBytes("/test.nds");
+            }
+            finally
+            {
+                TryDeleteDirectory(sourceDir);
+            }
+        }
+
+        [TestMethod]
+        [TestCategory(TestCategory)]
+        public async Task GetFilesAndDirectories_AfterModifyingDataFile_ReturnsNoDuplicatesAndUsesForwardSlashes()
+        {
+            var romBytes = await CreateMinimalNdsRomBytesAsync();
+            var tempDir = Path.Combine(Path.GetTempPath(), "SkyEditor.NdsToolkit.Tests", Guid.NewGuid().ToString());
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                using var rom = await NdsRom.LoadFromFile(romBytes);
+                var fs = new NdsFileSystem(rom, tempDir, PhysicalFileSystem.Instance, disposeVirtualPath: false);
+
+                using (var stream = fs.OpenFileWriteOnly("/data/sub/test.bin"))
+                {
+                    stream.SetLength(0);
+                    stream.Write([5, 6, 7, 8]);
+                }
+
+                using (var stream = fs.OpenFileWriteOnly("/data/sub/added.bin"))
+                {
+                    stream.Write([9, 10]);
+                }
+
+                var files = fs.GetFiles("/", "*", topDirectoryOnly: false);
+                Assert.IsFalse(files.Any(f => f.Contains('\\')), "Paths should not contain backslashes.");
+                Assert.AreEqual(files.Length, files.Distinct().Count(), "GetFiles should not return duplicate entries.");
+                CollectionAssert.Contains(files, "/data/sub/test.bin");
+                CollectionAssert.Contains(files, "/data/sub/added.bin");
+
+                var dirs = fs.GetDirectories("/data", topDirectoryOnly: false);
+                Assert.IsFalse(dirs.Any(d => d.Contains('\\')), "Directory paths should not contain backslashes.");
+                Assert.AreEqual(dirs.Length, dirs.Distinct().Count(), "GetDirectories should not return duplicate entries.");
+                CollectionAssert.Contains(dirs, "/data/sub");
+
+                // Round-trip save and reload should also have no duplicates
+                var memFs = new InMemoryFileSystem();
+                await rom.Save("/patched.nds", memFs);
+                using var reloaded = await NdsRom.LoadFromFile(memFs.ReadAllBytes("/patched.nds"));
+                var reloadedFiles = reloaded.FileSystem.GetFiles("/", "*", topDirectoryOnly: false);
+                Assert.AreEqual(reloadedFiles.Length, reloadedFiles.Distinct().Count(), "Reloaded ROM should not have duplicate files.");
+            }
+            finally
+            {
+                TryDeleteDirectory(tempDir);
+            }
+        }
+
+        [TestMethod]
+        [TestCategory(TestCategory)]
+        public async Task GetFiles_Overlay_ReturnsNormalizedForwardSlashPaths()
+        {
+            var romBytes = await CreateMinimalNdsRomBytesAsync();
+            using var rom = await NdsRom.LoadFromFile(romBytes);
+
+            using (var stream = rom.FileSystem.OpenFileWriteOnly("/overlay/overlay_0000.bin"))
+            {
+                stream.Write([1, 2, 3]);
+            }
+
+            using (var stream = rom.FileSystem.OpenFileWriteOnly("/overlay7/overlay_0001.bin"))
+            {
+                stream.Write([4, 5, 6]);
+            }
+
+            var overlay9 = rom.FileSystem.GetFiles("/overlay", "*", topDirectoryOnly: true);
+            CollectionAssert.Contains(overlay9, "/overlay/overlay_0000.bin");
+            Assert.IsFalse(overlay9.Any(p => p.Contains('\\')));
+
+            var overlay7 = rom.FileSystem.GetFiles("/overlay7", "*", topDirectoryOnly: true);
+            CollectionAssert.Contains(overlay7, "/overlay7/overlay_0001.bin");
+            Assert.IsFalse(overlay7.Any(p => p.Contains('\\')));
+        }
+
+        private static void TryDeleteDirectory(string path)
+        {
+            if (!Directory.Exists(path))
+            {
+                return;
+            }
+
+            try
+            {
+                Directory.Delete(path, recursive: true);
+            }
+            catch (IOException)
+            {
+                // Ignore transient file locks on temp cleanup
+            }
+        }
+    }
+}
