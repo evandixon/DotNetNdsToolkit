@@ -131,7 +131,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
 
         private FileAllocationEntry? GetFATEntry(string path)
         {
-            if (rom.Header == null)
+            if (rom.Header == null || rom.RawData == null)
             {
                 return null;
             }
@@ -220,9 +220,10 @@ namespace SkyEditor.NdsToolkit.Subtypes
 
         public long GetFileLength(string filename)
         {
-            if (virtualFileSystem != null && virtualFileSystem.FileExists(GetVirtualPath(filename)))
+            var virtualPath = GetVirtualPath(filename);
+            if (virtualFileSystem != null && virtualFileSystem.FileExists(virtualPath))
             {
-                return virtualFileSystem.GetFileLength(filename);
+                return virtualFileSystem.GetFileLength(virtualPath);
             }
 
             return GetRequiredFATEntry(filename).Length;
@@ -585,41 +586,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
 
         public Stream OpenFile(string filename)
         {
-            if (virtualFileSystem == null)
-            {
-                throw new NotSupportedException("Cannot open a file as a stream without an IO provider.");
-            }
-
-            var virtualPath = GetVirtualPath(filename);
-            var virtualDirectory = Path.GetDirectoryName(virtualPath);
-            if (string.IsNullOrEmpty(virtualDirectory))
-            {
-                throw new InvalidOperationException($"Could not get directory for virtual path '{virtualPath}'");
-            }
-            if (!virtualFileSystem.DirectoryExists(virtualDirectory))
-            {
-                virtualFileSystem.CreateDirectory(virtualDirectory);
-            }
-
-            var file = virtualFileSystem.OpenFile(virtualPath);
-            var entry = GetFATEntry(filename);
-            if (entry != null)
-            {
-                if (rom.RawData == null)
-                {
-                    throw new InvalidOperationException("ROM must be loaded from file to read a FAT entry");
-                }
-                var data = rom.RawData.ReadArray(entry.Value.Offset, entry.Value.Length);
-
-#if NET10_0_OR_GREATER
-                file.Write(data);
-#else
-                file.Write(data, 0, data.Length);
-#endif
-                file.Position = 0;
-            }
-
-            return file;
+            return OpenVirtualFile(filename);
         }
 
         public Stream OpenFileReadOnly(string filename)
@@ -638,6 +605,11 @@ namespace SkyEditor.NdsToolkit.Subtypes
 
         public Stream OpenFileWriteOnly(string filename)
         {
+            return OpenVirtualFile(filename);
+        }
+
+        private Stream OpenVirtualFile(string filename)
+        {
             if (virtualFileSystem == null)
             {
                 throw new NotSupportedException("Cannot open a file as a stream without an IO provider.");
@@ -654,21 +626,25 @@ namespace SkyEditor.NdsToolkit.Subtypes
                 virtualFileSystem.CreateDirectory(virtualDirectory);
             }
 
+            var existsInVirtual = virtualFileSystem.FileExists(virtualPath);
             var file = virtualFileSystem.OpenFile(virtualPath);
-            var entry = GetFATEntry(filename);
-            if (entry != null)
+            if (!existsInVirtual)
             {
-                if (rom.RawData == null)
+                var entry = GetFATEntry(filename);
+                if (entry != null)
                 {
-                    throw new InvalidOperationException("ROM must be loaded from file to read a FAT entry");
-                }
-                var data = rom.RawData.ReadArray(entry.Value.Offset, entry.Value.Length);
+                    if (rom.RawData == null)
+                    {
+                        throw new InvalidOperationException("ROM must be loaded from file to read a FAT entry");
+                    }
+                    var data = rom.RawData.ReadArray(entry.Value.Offset, entry.Value.Length);
 #if NET10_0_OR_GREATER
-                file.Write(data);
+                    file.Write(data);
 #else
-                file.Write(data, 0, data.Length);
+                    file.Write(data, 0, data.Length);
 #endif
-                file.Position = 0;
+                    file.Position = 0;
+                }
             }
 
             return file;

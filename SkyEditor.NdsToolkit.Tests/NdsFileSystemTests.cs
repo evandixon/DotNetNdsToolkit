@@ -113,6 +113,46 @@ namespace SkyEditor.NdsToolkit.Tests
             Assert.IsFalse(overlay7.Any(p => p.Contains('\\')));
         }
 
+        [TestMethod]
+        [TestCategory(TestCategory)]
+        public async Task LoadFromDirectory_GetFileLengthAndOpenFileWriteOnlyHeader_SucceedsAndSaves()
+        {
+            var sourceDir = Path.Combine(Path.GetTempPath(), "SkyEditor.NdsToolkit.Tests", Guid.NewGuid().ToString());
+            Directory.CreateDirectory(Path.Combine(sourceDir, "data", "sub"));
+            Directory.CreateDirectory(Path.Combine(sourceDir, "overlay"));
+            try
+            {
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "header.bin"), new byte[NdsHeader.HeaderLength]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "arm9.bin"), new byte[0x20]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "arm7.bin"), new byte[0x20]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y9.bin"), new byte[32]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y7.bin"), []);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "banner.bin"), new byte[0x840]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "overlay", "overlay_0000.bin"), [0, 1, 2, 3]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "data", "sub", "test.bin"), [1, 2, 3, 4]);
+
+                using var rom = NdsRom.LoadFromDirectory(sourceDir);
+                Assert.AreEqual(4, rom.FileSystem.GetFileLength("/data/sub/test.bin"));
+
+                using (var stream = rom.FileSystem.OpenFileWriteOnly("/header.bin"))
+                {
+                    var bytes = new byte[NdsHeader.HeaderLength];
+                    bytes[0] = (byte)'T';
+                    stream.SetLength(0);
+                    stream.Write(bytes);
+                }
+
+                var memFs = new InMemoryFileSystem();
+                await rom.Save("/rebuilt.nds", memFs);
+                using var reloaded = await NdsRom.LoadFromFile(memFs.ReadAllBytes("/rebuilt.nds"));
+                Assert.AreEqual('T', reloaded.Header!.GameTitle[0]);
+            }
+            finally
+            {
+                TryDeleteDirectory(sourceDir);
+            }
+        }
+
         private static void TryDeleteDirectory(string path)
         {
             if (!Directory.Exists(path))
