@@ -26,12 +26,14 @@ namespace SkyEditor.NdsToolkit
         /// Loads a ROM from a file
         /// </summary>
         /// <param name="data">The raw data of the ROM. Create a <see cref="BinaryFile"/> containing your data if you're unsure what to provide.</param>
-        public static async Task<NdsRom> LoadFromFile(IReadOnlyBinaryDataAccessor data, bool disposeData = false)
+        /// <param name="disposeData">Whether to dispose <paramref name="data"/> when the <see cref="NdsRom"/> is disposed.</param>
+        /// <param name="options">Optional settings for loading and interacting with the ROM.</param>
+        public static async Task<NdsRom> LoadFromFile(IReadOnlyBinaryDataAccessor data, bool disposeData = false, NdsRomOptions? options = null)
         {
             var virtualFileSystem = PhysicalFileSystem.Instance;
             var virtualPath = Path.Combine(Path.GetTempPath(), "SkyEditor.IO.NDS", Guid.NewGuid().ToString());
 
-            var rom = new NdsRom(data, disposeData, virtualPath, virtualFileSystem, true);
+            var rom = new NdsRom(data, disposeData, virtualPath, virtualFileSystem, true, options);
 
             await rom.LoadRomHeader().ConfigureAwait(false);
 
@@ -42,40 +44,44 @@ namespace SkyEditor.NdsToolkit
         /// Loads a ROM from a file
         /// </summary>
         /// <param name="filename">Path to the file to load</param>
-        /// <param name="fileSystem">File system containing the file to load. Use <see cref="LoadFromDirectory(string)"/> instead if you want your OS's file system.</param>
-        public static async Task<NdsRom> LoadFromFile(string filename, IFileSystem fileSystem)
+        /// <param name="fileSystem">File system containing the file to load. Use <see cref="LoadFromDirectory(string, NdsRomOptions?)"/> instead if you want your OS's file system.</param>
+        /// <param name="options">Optional settings for loading and interacting with the ROM.</param>
+        public static async Task<NdsRom> LoadFromFile(string filename, IFileSystem fileSystem, NdsRomOptions? options = null)
         {
             var binaryFile = new BinaryFile(filename, fileSystem);
-            return await LoadFromFile(binaryFile, disposeData: true).ConfigureAwait(false);
+            return await LoadFromFile(binaryFile, disposeData: true, options).ConfigureAwait(false);
         }
 
         /// <summary>
         /// Loads a ROM from a file
         /// </summary>
         /// <param name="filename">Path to the file to load</param>
-        public static async Task<NdsRom> LoadFromFile(string filename)
+        /// <param name="options">Optional settings for loading and interacting with the ROM.</param>
+        public static async Task<NdsRom> LoadFromFile(string filename, NdsRomOptions? options = null)
         {
-            return await LoadFromFile(filename, PhysicalFileSystem.Instance).ConfigureAwait(false);
+            return await LoadFromFile(filename, PhysicalFileSystem.Instance, options).ConfigureAwait(false);
         }
 
         /// <summary>
         /// Loads a ROM from a file
         /// </summary>
         /// <param name="rawData">The raw binary data that was in the file to load</param>
-        public static async Task<NdsRom> LoadFromFile(byte[] rawData)
+        /// <param name="options">Optional settings for loading and interacting with the ROM.</param>
+        public static async Task<NdsRom> LoadFromFile(byte[] rawData, NdsRomOptions? options = null)
         {
             var binaryFile = new BinaryFile(rawData);
-            return await LoadFromFile(binaryFile, true).ConfigureAwait(false);
+            return await LoadFromFile(binaryFile, true, options).ConfigureAwait(false);
         }
 
         /// <summary>
         /// Loads a ROM from a file
         /// </summary>
         /// <param name="rawData">The raw binary data that was in the file to load</param>
-        public static async Task<NdsRom> LoadFromFile(Memory<byte> rawData)
+        /// <param name="options">Optional settings for loading and interacting with the ROM.</param>
+        public static async Task<NdsRom> LoadFromFile(Memory<byte> rawData, NdsRomOptions? options = null)
         {
             var binaryFile = new BinaryFile(rawData);
-            return await LoadFromFile(binaryFile, true).ConfigureAwait(false);
+            return await LoadFromFile(binaryFile, true, options).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -83,10 +89,11 @@ namespace SkyEditor.NdsToolkit
         /// </summary>
         /// <param name="rawData">A stream containing the data to load</param>
         /// <param name="disposeData">Whether to dispose <paramref name="rawData"/> when the <see cref="NdsRom"/> is disposed.</param>
-        public static async Task<NdsRom> LoadFromFile(Stream rawData, bool disposeData = false)
+        /// <param name="options">Optional settings for loading and interacting with the ROM.</param>
+        public static async Task<NdsRom> LoadFromFile(Stream rawData, bool disposeData = false, NdsRomOptions? options = null)
         {
             var binaryFile = new BinaryFile(rawData);
-            return await LoadFromFile(binaryFile, disposeData).ConfigureAwait(false);
+            return await LoadFromFile(binaryFile, disposeData, options).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -95,20 +102,22 @@ namespace SkyEditor.NdsToolkit
         /// <param name="rawData">A memory mapped file containing the data to load.</param>
         /// <param name="fileLength">Length of <paramref name="rawData"/>, in bytes.</param>
         /// <param name="disposeData">Whether to dispose <paramref name="rawData"/> when the <see cref="NdsRom"/> is disposed.</param>
-        public static async Task<NdsRom> LoadFromFile(MemoryMappedFile rawData, int fileLength, bool disposeData = false)
+        /// <param name="options">Optional settings for loading and interacting with the ROM.</param>
+        public static async Task<NdsRom> LoadFromFile(MemoryMappedFile rawData, int fileLength, bool disposeData = false, NdsRomOptions? options = null)
         {
             var binaryFile = new BinaryFile(rawData, fileLength);
-            return await LoadFromFile(binaryFile, disposeData).ConfigureAwait(false);
+            return await LoadFromFile(binaryFile, disposeData, options).ConfigureAwait(false);
         }
 
         /// <summary>
         /// Loads a ROM from an already-extracted ROM.
         /// </summary>
         /// <param name="directory">Directory containing the extracted files</param>
-        /// <param name="fileSystem">File system containing <paramref name="directory"/>. If you want your OS's file system, use <see cref="LoadFromDirectory(string)"/> instead.</param>
-        public static NdsRom LoadFromDirectory(string directory, IFileSystem fileSystem)
+        /// <param name="fileSystem">File system containing <paramref name="directory"/>. If you want your OS's file system, use <see cref="LoadFromDirectory(string, NdsRomOptions?)"/> instead.</param>
+        /// <param name="options">Optional settings for loading and interacting with the ROM.</param>
+        public static NdsRom LoadFromDirectory(string directory, IFileSystem fileSystem, NdsRomOptions? options = null)
         {
-            var rom = new NdsRom(null, false, directory, fileSystem, false);
+            var rom = new NdsRom(null, false, directory, fileSystem, false, options);
             if (rom.FileSystem.FileExists("/header.bin"))
             {
                 rom.Header = new NdsHeader(new BinaryFile(rom.FileSystem.ReadAllBytes("/header.bin")));
@@ -120,9 +129,10 @@ namespace SkyEditor.NdsToolkit
         /// Loads a ROM from an already-extracted ROM.
         /// </summary>
         /// <param name="directory">Directory containing the extracted files</param>
-        public static NdsRom LoadFromDirectory(string directory)
+        /// <param name="options">Optional settings for loading and interacting with the ROM.</param>
+        public static NdsRom LoadFromDirectory(string directory, NdsRomOptions? options = null)
         {
-            return LoadFromDirectory(directory, PhysicalFileSystem.Instance);
+            return LoadFromDirectory(directory, PhysicalFileSystem.Instance, options);
         }
 
         /// <summary>
@@ -133,16 +143,22 @@ namespace SkyEditor.NdsToolkit
             return data.Length > 0x15D && await data.ReadByteAsync(0x15C) == 0x56 && await data.ReadByteAsync(0x15D) == 0xCF;
         }
 
-        protected NdsRom(IReadOnlyBinaryDataAccessor? data, bool disposeData, string virtualPath, IFileSystem virtualFileSystem, bool disposeVirtualPath)
+        protected NdsRom(IReadOnlyBinaryDataAccessor? data, bool disposeData, string virtualPath, IFileSystem virtualFileSystem, bool disposeVirtualPath, NdsRomOptions? options = null)
         {
             RawData = data;
             this.disposeData = disposeData;
             this.disposeVirtualPath = disposeVirtualPath;
-            FileSystem = new NdsFileSystem(this, virtualPath, virtualFileSystem, disposeVirtualPath);
+            Options = options ?? new NdsRomOptions();
+            FileSystem = new NdsFileSystem(this, virtualPath, virtualFileSystem, disposeVirtualPath, Options);
         }
 
         private readonly bool disposeData;
         private readonly bool disposeVirtualPath;
+
+        /// <summary>
+        /// Options used when loading and interacting with the ROM.
+        /// </summary>
+        public NdsRomOptions Options { get; }
 
         /// <summary>
         /// The underlying data
@@ -292,7 +308,7 @@ namespace SkyEditor.NdsToolkit
             await arm9For.RunFor(i =>
             {
                 var entry = new OverlayTableEntry(overlay9Raw, i);
-                var overlayPath = $"/overlay/overlay_{entry.FileID.ToString().PadLeft(4, '0')}.bin";
+                var overlayPath = $"/overlay/overlay_{FileSystem.GetOverlayNumber(entry).ToString().PadLeft(4, '0')}.bin";
                 if (FileSystem.FileExists(overlayPath))
                 {
                     overlay9Alloc[entry.FileID] = FileSystem.ReadAllBytes(overlayPath);
@@ -306,7 +322,7 @@ namespace SkyEditor.NdsToolkit
             await arm7For.RunFor(i =>
             {
                 var entry = new OverlayTableEntry(overlay7Raw, i);
-                var overlayPath = $"/overlay7/overlay_{entry.FileID.ToString().PadLeft(4, '0')}.bin";
+                var overlayPath = $"/overlay7/overlay_{FileSystem.GetOverlayNumber(entry).ToString().PadLeft(4, '0')}.bin";
                 if (FileSystem.FileExists(overlayPath))
                 {
                     var data = FileSystem.ReadAllBytes(overlayPath);
@@ -318,7 +334,7 @@ namespace SkyEditor.NdsToolkit
             // - Nitrofs
             var overlay9Max = overlay9.Keys.Count > 0 ? overlay9.Keys.Max() : 0;
             var overlay7Max = overlay7.Keys.Count > 0 ? overlay7.Keys.Max() : 0;
-            var files = FileSystem.GetFiles("/data", "*", false);
+            var files = FileSystem.GetFiles($"/{FileSystem.EffectiveDataPath}", "*", false);
             var filesRead = 0;
             var filesFor = new AsyncFor();
             await filesFor.RunFor(i =>
@@ -336,7 +352,7 @@ namespace SkyEditor.NdsToolkit
 
             }, 0, files.Length - 1);
             // - FNT
-            var fntSection = EncodeFNT("/data", fileNames);
+            var fntSection = EncodeFNT($"/{FileSystem.EffectiveDataPath}", fileNames);
             if (progressReportToken != null)
             {
                 progressReportToken.Progress = 0.50f;

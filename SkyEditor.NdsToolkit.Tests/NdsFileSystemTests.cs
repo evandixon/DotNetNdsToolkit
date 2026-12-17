@@ -153,6 +153,146 @@ namespace SkyEditor.NdsToolkit.Tests
             }
         }
 
+        [TestMethod]
+        [TestCategory(TestCategory)]
+        public void NdsRomOptions_Defaults_AreExpected()
+        {
+            var options = new NdsRomOptions();
+            Assert.AreEqual("data", options.DataPath);
+            Assert.AreEqual(OverlayNumbering.OverlayId, options.OverlayNumbering);
+        }
+
+        [TestMethod]
+        [TestCategory(TestCategory)]
+        public async Task OverlayNumbering_UsesOverlayIdByDefaultAndFileIdWhenConfigured()
+        {
+            var sourceDir = Path.Combine(Path.GetTempPath(), "SkyEditor.NdsToolkit.Tests", Guid.NewGuid().ToString());
+            Directory.CreateDirectory(Path.Combine(sourceDir, "data"));
+            Directory.CreateDirectory(Path.Combine(sourceDir, "overlay"));
+            try
+            {
+                var overlay0Bytes = new byte[] { 0x10, 0x11, 0x12, 0x13 };
+                var overlay1Bytes = new byte[] { 0x20, 0x21, 0x22, 0x23 };
+
+                // Overlay 0 has OverlayID=0, FileID=0; Overlay 1 has OverlayID=1, FileID=1
+                // In Save(), overlay9[entry.OverlayID] = entry and overlay9Alloc[entry.FileID] = data
+                // To test OverlayID != FileID, set OverlayID=0, FileID=1 on entry 0, and OverlayID=1, FileID=0 on entry 1
+                var entry0 = new OverlayTableEntry
+                {
+                    OverlayID = 0,
+                    RamAddress = 0x02000000,
+                    RamSize = overlay0Bytes.Length,
+                    FileID = 1
+                };
+                var entry1 = new OverlayTableEntry
+                {
+                    OverlayID = 1,
+                    RamAddress = 0x02001000,
+                    RamSize = overlay1Bytes.Length,
+                    FileID = 0
+                };
+                var y9 = entry0.GetBytes().Concat(new byte[4])
+                    .Concat(entry1.GetBytes()).Concat(new byte[4])
+                    .ToArray();
+
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "header.bin"), new byte[NdsHeader.HeaderLength]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "arm9.bin"), new byte[0x20]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "arm7.bin"), new byte[0x20]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y9.bin"), y9);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y7.bin"), []);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "banner.bin"), new byte[0x840]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "overlay", "overlay_0000.bin"), overlay0Bytes);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "overlay", "overlay_0001.bin"), overlay1Bytes);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "data", "test.bin"), [1, 2, 3]);
+
+                var memFs = new InMemoryFileSystem();
+                using (var buildRom = NdsRom.LoadFromDirectory(sourceDir))
+                {
+                    await buildRom.Save("/test.nds", memFs);
+                }
+                var romBytes = memFs.ReadAllBytes("/test.nds");
+
+                // Default: OverlayId
+                using (var romByOverlayId = await NdsRom.LoadFromFile(romBytes))
+                {
+                    Assert.AreEqual(OverlayNumbering.OverlayId, romByOverlayId.Options.OverlayNumbering);
+                    var files = romByOverlayId.FileSystem.GetFiles("/overlay", "*", true);
+                    CollectionAssert.AreEquivalent(new[] { "/overlay/overlay_0000.bin", "/overlay/overlay_0001.bin" }, files);
+                    CollectionAssert.AreEqual(overlay0Bytes, romByOverlayId.FileSystem.ReadAllBytes("/overlay/overlay_0000.bin"));
+                    CollectionAssert.AreEqual(overlay1Bytes, romByOverlayId.FileSystem.ReadAllBytes("/overlay/overlay_0001.bin"));
+                }
+
+                // FileId
+                using (var romByFileId = await NdsRom.LoadFromFile(romBytes, new NdsRomOptions { OverlayNumbering = OverlayNumbering.FileId }))
+                {
+                    var files = romByFileId.FileSystem.GetFiles("/overlay", "*", true);
+                    CollectionAssert.AreEquivalent(new[] { "/overlay/overlay_0000.bin", "/overlay/overlay_0001.bin" }, files);
+                    CollectionAssert.AreEqual(overlay1Bytes, romByFileId.FileSystem.ReadAllBytes("/overlay/overlay_0000.bin"));
+                    CollectionAssert.AreEqual(overlay0Bytes, romByFileId.FileSystem.ReadAllBytes("/overlay/overlay_0001.bin"));
+                }
+            }
+            finally
+            {
+                TryDeleteDirectory(sourceDir);
+            }
+        }
+
+        [TestMethod]
+        [TestCategory(TestCategory)]
+        public async Task DataPathOption_UsesConfiguredDataDirectory()
+        {
+            var romBytes = await CreateMinimalNdsRomBytesAsync();
+            var options = new NdsRomOptions { DataPath = "customdata" };
+            using var rom = await NdsRom.LoadFromFile(romBytes, options);
+
+            Assert.IsTrue(rom.FileSystem.DirectoryExists("/customdata"));
+            Assert.IsTrue(rom.FileSystem.FileExists("/customdata/sub/test.bin"));
+            CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, rom.FileSystem.ReadAllBytes("/customdata/sub/test.bin"));
+            var files = rom.FileSystem.GetFiles("/", "*", topDirectoryOnly: false);
+            CollectionAssert.Contains(files, "/customdata/sub/test.bin");
+            CollectionAssert.DoesNotContain(files, "/data/sub/test.bin");
+
+            var sourceDir = Path.Combine(Path.GetTempPath(), "SkyEditor.NdsToolkit.Tests", Guid.NewGuid().ToString());
+            Directory.CreateDirectory(Path.Combine(sourceDir, "customdata", "sub"));
+            Directory.CreateDirectory(Path.Combine(sourceDir, "overlay"));
+            try
+            {
+                var entry0 = new OverlayTableEntry { OverlayID = 0, RamAddress = 0x02000000, RamSize = 4, FileID = 0 };
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "header.bin"), new byte[NdsHeader.HeaderLength]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "arm9.bin"), new byte[0x20]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "arm7.bin"), new byte[0x20]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y9.bin"), entry0.GetBytes().Concat(new byte[4]).ToArray());
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y7.bin"), []);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "banner.bin"), new byte[0x840]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "overlay", "overlay_0000.bin"), [0, 1, 2, 3]);
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "customdata", "sub", "test.bin"), [1, 2, 3, 4]);
+
+                using var dirRom = NdsRom.LoadFromDirectory(sourceDir, options);
+                var memFs = new InMemoryFileSystem();
+                await dirRom.Save("/custom.nds", memFs);
+                using var reloaded = await NdsRom.LoadFromFile(memFs.ReadAllBytes("/custom.nds"));
+                Assert.IsTrue(reloaded.FileSystem.FileExists("/data/sub/test.bin"));
+            }
+            finally
+            {
+                TryDeleteDirectory(sourceDir);
+            }
+        }
+
+        [TestMethod]
+        [TestCategory(TestCategory)]
+        public async Task FileSystemDataPath_IsUsedWhenOptionsNotProvided()
+        {
+            var romBytes = await CreateMinimalNdsRomBytesAsync();
+            using var rom = await NdsRom.LoadFromFile(romBytes);
+            Assert.IsNull(rom.FileSystem.DataPath);
+
+            rom.FileSystem.DataPath = "legacydata";
+            Assert.IsTrue(rom.FileSystem.DirectoryExists("/legacydata"));
+            Assert.IsTrue(rom.FileSystem.FileExists("/legacydata/sub/test.bin"));
+            CollectionAssert.AreEqual(new byte[] { 1, 2, 3, 4 }, rom.FileSystem.ReadAllBytes("/legacydata/sub/test.bin"));
+        }
+
         private static void TryDeleteDirectory(string path)
         {
             if (!Directory.Exists(path))
