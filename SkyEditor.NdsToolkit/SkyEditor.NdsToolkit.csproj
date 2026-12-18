@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>net10.0;netstandard2.0</TargetFrameworks>
+    <TargetFrameworks>net11.0;net10.0;netstandard2.0</TargetFrameworks>
 	<Version>3.0.0</Version>
 	<Nullable>enable</Nullable>
 	<LangVersion>14</LangVersion>
@@ -10,8 +10,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="SkyEditor.IO" Version="5.1.23" />
-    <PackageReference Include="SkyEditor.Utilities.AsyncFor" Version="5.0.0" />
+    <PackageReference Include="SkyEditor.IO" Version="5.1.24" />
+    <PackageReference Include="SkyEditor.Utilities.AsyncFor" Version="5.0.3" />
   </ItemGroup>
 
   <ItemGroup>

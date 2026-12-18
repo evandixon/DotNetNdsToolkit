@@ -1,8 +1,7 @@
-﻿using SkyEditor.IO.FileSystem;
-using SkyEditor.NdsToolkit;
+﻿using SkyEditor.NdsToolkit;
+using SkyEditor.Utilities.AsyncFor;
 using System;
 using System.IO;
-using System.IO.Compression;
 using System.Threading.Tasks;
 
 namespace NdsToolkitConsole
@@ -68,12 +67,86 @@ namespace NdsToolkitConsole
             if (File.Exists(filename))
             {
                 using var file = await NdsRom.LoadFromFile(filename, options);
-                await file.Unpack(dir);
+                await RunWithProgress("Extracting", token => file.Unpack(dir, token));
             }
             else if (Directory.Exists(filename))
             {
                 using var file = NdsRom.LoadFromDirectory(filename, options);
-                await file.Save(dir);
+                await RunWithProgress("Building", token => file.Save(dir, token));
+            }
+        }
+
+        private static async Task RunWithProgress(string operationLabel, Func<ProgressReportToken, Task> action)
+        {
+            var token = new ProgressReportToken();
+            var consoleLock = new object();
+            string lastLine = null;
+            int lastLength = 0;
+            bool hasWrittenOutput = false;
+            bool hasWrittenNewLine = false;
+
+            void RenderProgress(bool forceNewLine = false)
+            {
+                lock (consoleLock)
+                {
+                    var progress = Math.Clamp(token.Progress, 0f, 1f);
+                    var percent = (int)Math.Round(progress * 100);
+                    var message = string.IsNullOrWhiteSpace(token.Message) ? operationLabel : token.Message;
+
+                    string line;
+                    if (token.IsIndeterminate && !token.IsCompleted)
+                    {
+                        line = $"{message}...";
+                    }
+                    else
+                    {
+                        const int barWidth = 20;
+                        var filled = (int)Math.Round(progress * barWidth);
+                        var bar = new string('#', filled) + new string('-', barWidth - filled);
+                        line = $"[{bar}] {percent,3}% {message}";
+                    }
+
+                    if (line != lastLine)
+                    {
+                        lastLine = line;
+                        hasWrittenOutput = true;
+                        if (Console.IsOutputRedirected)
+                        {
+                            Console.WriteLine(line);
+                        }
+                        else
+                        {
+                            var padded = line.Length < lastLength ? line.PadRight(lastLength) : line;
+                            lastLength = Math.Max(lastLength, line.Length);
+                            Console.Write($"\r{padded}");
+                        }
+                    }
+
+                    if (forceNewLine && hasWrittenOutput && !hasWrittenNewLine && !Console.IsOutputRedirected)
+                    {
+                        Console.WriteLine();
+                        hasWrittenNewLine = true;
+                    }
+                }
+            }
+
+            token.ProgressChanged += (_, _) => RenderProgress();
+            token.Completed += (_, _) => RenderProgress(forceNewLine: true);
+
+            try
+            {
+                await action(token);
+            }
+            finally
+            {
+                lock (consoleLock)
+                {
+                    if (hasWrittenOutput && !hasWrittenNewLine && !Console.IsOutputRedirected)
+                    {
+                        Console.WriteLine();
+                        hasWrittenNewLine = true;
+                    }
+                }
             }
         }
     }

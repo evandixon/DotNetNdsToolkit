@@ -217,6 +217,7 @@ namespace SkyEditor.NdsToolkit
             {
                 progressReportToken.IsIndeterminate = false;
                 progressReportToken.IsCompleted = false;
+                progressReportToken.Progress = 0;
             }
 
             // Ensure directory exists
@@ -249,16 +250,22 @@ namespace SkyEditor.NdsToolkit
                         }
                     }
                     provider.WriteAllBytes(dest, FileSystem.ReadAllBytes(currentItem));
-                    Interlocked.Increment(ref extractedFileCount);
-                    if (progressReportToken != null)
+                    var count = Interlocked.Increment(ref extractedFileCount);
+                    if (progressReportToken != null && totalFileCount > 0)
                     {
-                        progressReportToken.Progress = extractedFileCount / totalFileCount;
+                        progressReportToken.Progress = (float)count / totalFileCount;
                     }
                 });
 
                 extractionTasks.Add(currentTask);
             }
             await Task.WhenAll(extractionTasks);
+
+            if (progressReportToken != null)
+            {
+                progressReportToken.Progress = 1.0f;
+                progressReportToken.IsCompleted = true;
+            }
         }
         private readonly object _unpackDirectoryCreateLock = new();
 
@@ -266,9 +273,10 @@ namespace SkyEditor.NdsToolkit
         /// Extracts the files contained within the ROM.
         /// </summary>
         /// <param name="targetDir">Directory to store the extracted files</param>
-        public async Task Unpack(string targetDir)
+        /// <param name="progressReportToken">Optional token for reporting extraction progress.</param>
+        public async Task Unpack(string targetDir, ProgressReportToken? progressReportToken = null)
         {
-            await Unpack(targetDir, PhysicalFileSystem.Instance).ConfigureAwait(false);
+            await Unpack(targetDir, PhysicalFileSystem.Instance, progressReportToken).ConfigureAwait(false);
         }
 
         /// <summary>
