@@ -17,6 +17,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
             StaticInitStart = BitConverter.ToInt32(rawData, offset + 0x10);
             StaticInitEnd = BitConverter.ToInt32(rawData, offset + 0x14);
             FileID = BitConverter.ToInt32(rawData, offset + 0x18);
+            Flags = BitConverter.ToInt32(rawData, offset + 0x1C);
         }
 
         public int OverlayID { get; set; }
@@ -26,10 +27,11 @@ namespace SkyEditor.NdsToolkit.Subtypes
         public int StaticInitStart { get; set; }
         public int StaticInitEnd { get; set; }
         public int FileID { get; set; }
+        public int Flags { get; set; }
 
         public byte[] GetBytes()
         {
-            var output = new List<byte>();
+            var output = new List<byte>(32);
 
             output.AddRange(BitConverter.GetBytes(OverlayID));
             output.AddRange(BitConverter.GetBytes(RamAddress));
@@ -38,18 +40,19 @@ namespace SkyEditor.NdsToolkit.Subtypes
             output.AddRange(BitConverter.GetBytes(StaticInitStart));
             output.AddRange(BitConverter.GetBytes(StaticInitEnd));
             output.AddRange(BitConverter.GetBytes(FileID));
+            output.AddRange(BitConverter.GetBytes(Flags));
 
             return output.ToArray();
         }
 
         public static bool operator ==(OverlayTableEntry a, OverlayTableEntry b)
         {
-            return a.OverlayID == b.OverlayID && a.RamAddress == b.RamAddress && a.RamSize == b.RamSize && a.BssSize == b.BssSize && a.StaticInitStart == b.StaticInitStart && a.StaticInitEnd == b.StaticInitEnd && a.FileID == b.FileID;
+            return a.OverlayID == b.OverlayID && a.RamAddress == b.RamAddress && a.RamSize == b.RamSize && a.BssSize == b.BssSize && a.StaticInitStart == b.StaticInitStart && a.StaticInitEnd == b.StaticInitEnd && a.FileID == b.FileID && a.Flags == b.Flags;
         }
 
         public static bool operator !=(OverlayTableEntry a, OverlayTableEntry b)
         {
-            return a.OverlayID != b.OverlayID || a.RamAddress != b.RamAddress || a.RamSize != b.RamSize || a.BssSize != b.BssSize || a.StaticInitStart != b.StaticInitStart || a.StaticInitEnd != b.StaticInitEnd || a.FileID != b.FileID;
+            return a.OverlayID != b.OverlayID || a.RamAddress != b.RamAddress || a.RamSize != b.RamSize || a.BssSize != b.BssSize || a.StaticInitStart != b.StaticInitStart || a.StaticInitEnd != b.StaticInitEnd || a.FileID != b.FileID || a.Flags != b.Flags;
         }
 
         public override bool Equals(object? obj)
@@ -59,7 +62,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
 
         public override int GetHashCode()
         {
-            return OverlayID ^ RamAddress ^ RamSize ^ BssSize ^ StaticInitStart ^ StaticInitEnd ^ FileID;
+            return OverlayID ^ RamAddress ^ RamSize ^ BssSize ^ StaticInitStart ^ StaticInitEnd ^ FileID ^ Flags;
         }
     }
 }

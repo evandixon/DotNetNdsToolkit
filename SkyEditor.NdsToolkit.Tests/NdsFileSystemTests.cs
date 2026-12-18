@@ -191,8 +191,8 @@ namespace SkyEditor.NdsToolkit.Tests
                     RamSize = overlay1Bytes.Length,
                     FileID = 0
                 };
-                var y9 = entry0.GetBytes().Concat(new byte[4])
-                    .Concat(entry1.GetBytes()).Concat(new byte[4])
+                var y9 = entry0.GetBytes()
+                    .Concat(entry1.GetBytes())
                     .ToArray();
 
                 await File.WriteAllBytesAsync(Path.Combine(sourceDir, "header.bin"), new byte[NdsHeader.HeaderLength]);
@@ -261,7 +261,7 @@ namespace SkyEditor.NdsToolkit.Tests
                 await File.WriteAllBytesAsync(Path.Combine(sourceDir, "header.bin"), new byte[NdsHeader.HeaderLength]);
                 await File.WriteAllBytesAsync(Path.Combine(sourceDir, "arm9.bin"), new byte[0x20]);
                 await File.WriteAllBytesAsync(Path.Combine(sourceDir, "arm7.bin"), new byte[0x20]);
-                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y9.bin"), entry0.GetBytes().Concat(new byte[4]).ToArray());
+                await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y9.bin"), entry0.GetBytes());
                 await File.WriteAllBytesAsync(Path.Combine(sourceDir, "y7.bin"), []);
                 await File.WriteAllBytesAsync(Path.Combine(sourceDir, "banner.bin"), new byte[0x840]);
                 await File.WriteAllBytesAsync(Path.Combine(sourceDir, "overlay", "overlay_0000.bin"), [0, 1, 2, 3]);

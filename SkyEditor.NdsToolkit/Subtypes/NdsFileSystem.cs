@@ -1,17 +1,22 @@
-﻿using SkyEditor.IO.Binary;
-using SkyEditor.IO.FileSystem;
+﻿using SkyEditor.IO.FileSystem;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
-using System.Threading.Tasks;
 
 namespace SkyEditor.NdsToolkit.Subtypes
 {
     public class NdsFileSystem : IFileSystem, IDisposable
     {
+        internal const string FntFilename = "fnt.bin";
+        internal const string FatFilename = "fat.bin";
+        internal const string HeaderExtraFilename = "header_extra.bin";
+        internal const string BannerExtraFilename = "banner_extra.bin";
+        internal const string TrailingDataFilename = "trailingdata.bin";
+        internal const string ToolkitMetadataFilename = "SkyEditor.NdsToolkit.json";
+
         public NdsFileSystem(NdsRom rom, string virtualPath, IFileSystem virtualFileSystem, bool disposeVirtualPath, NdsRomOptions? options = null)
         {
             this.rom = rom ?? throw new ArgumentNullException(nameof(rom));
@@ -140,7 +145,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
 
         private string GetVirtualPath(string path)
         {
-            return Path.Combine(virtualPath, path.TrimStart('/'));
+            return (virtualPath.TrimEnd('/', '\\') + "/" + path.TrimStart('/')).Replace('\\', '/');
         }
 
         private FileAllocationEntry? GetFATEntry(string path)
@@ -167,7 +172,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     }
                     else
                     {
-                        return new FileAllocationEntry(rom.Header.Arm9RomOffset, rom.Header.Arm9RomOffset + rom.Header.Arm9Size + 0xC);
+                        return new FileAllocationEntry(rom.Header.Arm9RomOffset, rom.Header.Arm9RomOffset + rom.Header.Arm9Size);
                     }
                 case "header.bin":
                     return new FileAllocationEntry(0, 0x200);
@@ -177,6 +182,30 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     return new FileAllocationEntry(rom.Header.FileArm7OverlayOffset, rom.Header.FileArm7OverlayOffset + rom.Header.FileArm7OverlaySize);
                 case "y9.bin":
                     return new FileAllocationEntry(rom.Header.FileArm9OverlayOffset, rom.Header.FileArm9OverlayOffset + rom.Header.FileArm9OverlaySize);
+                case FntFilename:
+                    return new FileAllocationEntry(rom.Header.FilenameTableOffset, rom.Header.FilenameTableOffset + rom.Header.FilenameTableSize);
+                case FatFilename:
+                    return new FileAllocationEntry(rom.Header.FileAllocationTableOffset, rom.Header.FileAllocationTableOffset + rom.Header.FileAllocationTableSize);
+                case HeaderExtraFilename:
+                    if (HasNonZeroHeaderExtra())
+                    {
+                        return new FileAllocationEntry(NdsHeader.HeaderLength, rom.Header.Arm9RomOffset);
+                    }
+                    return null;
+                case BannerExtraFilename:
+                    if (HasNonDefaultBannerExtra())
+                    {
+                        var bannerEnd = rom.Header.IconOffset + rom.Header.IconLength;
+                        return new FileAllocationEntry(bannerEnd, bannerEnd + NdsRom.CalculatePaddingSize(rom.Header.IconLength));
+                    }
+                    return null;
+                case TrailingDataFilename:
+                    var trailingRange = GetTrailingDataRange();
+                    if (trailingRange.HasValue)
+                    {
+                        return new FileAllocationEntry(trailingRange.Value.Offset, trailingRange.Value.Offset + trailingRange.Value.Length);
+                    }
+                    return null;
                 default:
                     if (parts[0].Equals(EffectiveDataPath, StringComparison.CurrentCultureIgnoreCase))
                     {
@@ -194,6 +223,263 @@ namespace SkyEditor.NdsToolkit.Subtypes
             }
 
             return null;
+        }
+
+        private static bool IsToolkitMetadataPath(string path)
+        {
+            return path.Replace('\\', '/').TrimStart('/').Equals(ToolkitMetadataFilename, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private NdsToolkitMetadata BuildToolkitMetadata()
+        {
+            var header = rom.Header!;
+            var rawData = rom.RawData!;
+            var sectionPadding = DetectSectionPadding(header);
+            var postArm7Padding = DetectPostArm7Padding(header, sectionPadding);
+            var overlayCount = rom.Arm9OverlayTable.Count + rom.Arm7OverlayTable.Count;
+            var overlayPadding = DetectFatPadding(0, overlayCount, sectionPadding);
+            var lastOverlayPadding = DetectLastOverlayPadding(overlayCount, header.Arm7RomOffset, overlayPadding);
+            var filePadding = DetectFatPadding(overlayCount, rom.FAT.Count, 0xFF);
+            var sectionAlignment = DetectSectionAlignment(header);
+            var overlayAlignment = DetectFatAlignment(0, overlayCount);
+            var fileAlignment = DetectFatAlignment(overlayCount, rom.FAT.Count);
+
+            var bannerEnd = header.IconOffset + header.IconLength;
+            var bannerPadLength = NdsRom.CalculatePaddingSize(header.IconLength);
+            var nextNitroFile = rom.FAT.Skip(overlayCount).Where(x => x.Length > 0 && x.Offset >= bannerEnd).OrderBy(x => x.Offset).FirstOrDefault();
+            if (nextNitroFile.Length > 0)
+            {
+                bannerPadLength = nextNitroFile.Offset - bannerEnd;
+            }
+
+            var maxFatEnd = rom.FAT.Select(x => (long)x.EndAddress).DefaultIfEmpty(0).Max();
+            var expectedCartSize = (long)(Math.Pow(2, header.DeviceCapacity) * 128 * 1024);
+            var isTrimmed = rawData.Length < expectedCartSize || rawData.Length <= maxFatEnd;
+            var trailingPaddingByte = !isTrimmed && rawData.Length > 0 ? rawData.ReadByte(rawData.Length - 1) : (byte)0xFF;
+            var trailingPaddingLength = 0;
+
+            if (rawData.Length > maxFatEnd && maxFatEnd > 0 && isTrimmed)
+            {
+                var extraLen = (int)(rawData.Length - maxFatEnd);
+                if (extraLen <= 4096)
+                {
+                    var extraBytes = rawData.ReadArray(maxFatEnd, extraLen);
+                    if (extraBytes.All(b => b == extraBytes[0]))
+                    {
+                        trailingPaddingLength = extraLen;
+                        trailingPaddingByte = extraBytes[0];
+                    }
+                }
+            }
+
+            return new NdsToolkitMetadata
+            {
+                SectionPadding = sectionPadding,
+                PostArm7Padding = postArm7Padding != sectionPadding ? postArm7Padding : (byte?)null,
+                OverlayPadding = overlayPadding,
+                LastOverlayPadding = lastOverlayPadding != overlayPadding ? lastOverlayPadding : (byte?)null,
+                FilePadding = filePadding,
+                SectionAlignment = sectionAlignment,
+                OverlayAlignment = overlayAlignment,
+                FileAlignment = fileAlignment,
+                HeaderPaddingLength = Math.Max(0, header.Arm9RomOffset - NdsHeader.HeaderLength),
+                BannerPaddingLength = bannerPadLength,
+                IsTrimmed = isTrimmed,
+                TrailingPaddingByte = trailingPaddingByte,
+                TrailingPaddingLength = trailingPaddingLength
+            };
+        }
+
+        private (int Offset, int Length)? GetTrailingDataRange()
+        {
+            if (rom.Header == null || rom.RawData == null)
+            {
+                return null;
+            }
+
+            var header = rom.Header;
+            var rawData = rom.RawData;
+            var maxFatEnd = rom.FAT.Select(x => (long)x.EndAddress).DefaultIfEmpty(0).Max();
+            if (rawData.Length <= maxFatEnd || maxFatEnd <= 0 || maxFatEnd > int.MaxValue)
+            {
+                return null;
+            }
+
+            var expectedCartSize = (long)(Math.Pow(2, header.DeviceCapacity) * 128 * 1024);
+            var isTrimmed = rawData.Length < expectedCartSize || rawData.Length <= maxFatEnd;
+            if (isTrimmed)
+            {
+                var extraLen = (int)(rawData.Length - maxFatEnd);
+                if (extraLen <= 4096)
+                {
+                    var extraBytes = rawData.ReadArray(maxFatEnd, extraLen);
+                    if (!extraBytes.All(b => b == extraBytes[0]))
+                    {
+                        return ((int)maxFatEnd, extraLen);
+                    }
+                }
+                return null;
+            }
+
+            var trailingPaddingByte = rawData.ReadByte(rawData.Length - 1);
+            var probeLen = (int)Math.Min(4096, rawData.Length - maxFatEnd);
+            var probeBytes = rawData.ReadArray(maxFatEnd, probeLen);
+            var lastNonPad = Array.FindLastIndex(probeBytes, b => b != trailingPaddingByte);
+            if (lastNonPad >= 0 && lastNonPad < probeLen - 1)
+            {
+                return ((int)maxFatEnd, lastNonPad + 1);
+            }
+
+            return null;
+        }
+
+        private byte DetectPostArm7Padding(NdsHeader header, byte fallback)
+        {
+            var arm7End = header.Arm7RomOffset + header.Arm7Size;
+            var nextOffset = header.FileArm7OverlaySize > 0 ? header.FileArm7OverlayOffset : header.FilenameTableOffset;
+            if (nextOffset > arm7End)
+            {
+                return rom.RawData!.ReadByte(arm7End);
+            }
+
+            return fallback;
+        }
+
+        private byte DetectLastOverlayPadding(int overlayCount, int arm7Offset, byte fallback)
+        {
+            if (overlayCount <= 0)
+            {
+                return fallback;
+            }
+
+            var lastEnd = rom.FAT
+                .Take(overlayCount)
+                .Where(x => x.Length > 0)
+                .Select(x => x.EndAddress)
+                .DefaultIfEmpty(0)
+                .Max();
+
+            if (lastEnd > 0 && arm7Offset > lastEnd)
+            {
+                return rom.RawData!.ReadByte(lastEnd);
+            }
+
+            return fallback;
+        }
+
+        private static int DetectSectionAlignment(NdsHeader header)
+        {
+            int[] offsets =
+            {
+                header.FileArm9OverlayOffset,
+                header.Arm7RomOffset,
+                header.FileArm7OverlayOffset,
+                header.FilenameTableOffset,
+                header.FileAllocationTableOffset
+            };
+            foreach (var offset in offsets)
+            {
+                if (offset > 0 && (offset % 0x200) != 0)
+                {
+                    return 4;
+                }
+            }
+            return 0x200;
+        }
+
+        private byte DetectSectionPadding(NdsHeader header)
+        {
+            var rawData = rom.RawData!;
+            var arm9End = header.Arm9RomOffset + header.Arm9Size + (rom.CheckNeedsArm9Footer() ? 0xC : 0);
+            if (header.FileArm9OverlayOffset > arm9End)
+            {
+                return rawData.ReadByte(arm9End);
+            }
+
+            var arm7End = header.Arm7RomOffset + header.Arm7Size;
+            if (header.FilenameTableOffset > arm7End)
+            {
+                return rawData.ReadByte(arm7End);
+            }
+
+            return 0xFF;
+        }
+
+        private int DetectFatAlignment(int startIndex, int endIndexExclusive)
+        {
+            var entries = rom.FAT
+                .Skip(startIndex)
+                .Take(Math.Max(0, endIndexExclusive - startIndex))
+                .Where(x => x.Length > 0);
+
+            foreach (var entry in entries)
+            {
+                if ((entry.Offset % 0x200) != 0)
+                {
+                    return 4;
+                }
+            }
+            return 0x200;
+        }
+
+        private byte DetectFatPadding(int startIndex, int endIndexExclusive, byte fallback, int? nextSectionOffset = null)
+        {
+            var rawData = rom.RawData!;
+            var entries = rom.FAT
+                .Skip(startIndex)
+                .Take(Math.Max(0, endIndexExclusive - startIndex))
+                .Where(x => x.Length > 0)
+                .OrderBy(x => x.Offset)
+                .ToList();
+
+            for (int i = 0; i < entries.Count - 1; i += 1)
+            {
+                var endAddr = entries[i].EndAddress;
+                if (entries[i + 1].Offset > endAddr && (endAddr % 0x200) != 0)
+                {
+                    return rawData.ReadByte(endAddr);
+                }
+            }
+
+            if (nextSectionOffset.HasValue && entries.Count > 0)
+            {
+                var lastEnd = entries[entries.Count - 1].EndAddress;
+                if (nextSectionOffset.Value > lastEnd)
+                {
+                    return rawData.ReadByte(lastEnd);
+                }
+            }
+
+            return fallback;
+        }
+
+        private bool HasNonZeroHeaderExtra()
+        {
+            if (rom.Header == null || rom.RawData == null || rom.Header.Arm9RomOffset <= NdsHeader.HeaderLength)
+            {
+                return false;
+            }
+
+            var extraLen = rom.Header.Arm9RomOffset - NdsHeader.HeaderLength;
+            var extraBytes = rom.RawData.ReadArray(NdsHeader.HeaderLength, extraLen);
+            return extraBytes.Any(b => b != 0);
+        }
+
+        private bool HasNonDefaultBannerExtra()
+        {
+            if (rom.Header == null || rom.RawData == null)
+            {
+                return false;
+            }
+
+            var bannerPadLen = NdsRom.CalculatePaddingSize(rom.Header.IconLength);
+            if (bannerPadLen <= 0)
+            {
+                return false;
+            }
+
+            var bannerPadBytes = rom.RawData.ReadArray(rom.Header.IconOffset + rom.Header.IconLength, bannerPadLen);
+            return bannerPadBytes.Any(b => b != 0xFF);
         }
 
         private FileAllocationEntry? GetOverlayFATEntry(string[] parts, IReadOnlyList<OverlayTableEntry> overlayTable)
@@ -227,12 +513,18 @@ namespace SkyEditor.NdsToolkit.Subtypes
                 return virtualFileSystem.GetFileLength(virtualPath);
             }
 
+            if (IsToolkitMetadataPath(filename) && rom.Header != null && rom.RawData != null)
+            {
+                return BuildToolkitMetadata().ToJsonBytes().Length;
+            }
+
             return GetRequiredFATEntry(filename).Length;
         }
 
         public bool FileExists(string filename)
         {
             return (virtualFileSystem != null && virtualFileSystem.FileExists(GetVirtualPath(filename)))
+                || (IsToolkitMetadataPath(filename) && rom.Header != null && rom.RawData != null)
                 || GetFATEntry(filename).HasValue;
         }
 
@@ -330,6 +622,24 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     output.Add("/banner.bin");
                     output.Add("/y7.bin");
                     output.Add("/y9.bin");
+                    output.Add("/" + FntFilename);
+                    output.Add("/" + FatFilename);
+                    if (rom.Header != null && rom.RawData != null)
+                    {
+                        output.Add("/" + ToolkitMetadataFilename);
+                    }
+                    if (HasNonZeroHeaderExtra())
+                    {
+                        output.Add("/" + HeaderExtraFilename);
+                    }
+                    if (HasNonDefaultBannerExtra())
+                    {
+                        output.Add("/" + BannerExtraFilename);
+                    }
+                    if (GetTrailingDataRange().HasValue)
+                    {
+                        output.Add("/" + TrailingDataFilename);
+                    }
                     if (!topDirectoryOnly)
                     {
                         output.AddRange(this.GetFiles("/overlay", searchPattern, topDirectoryOnly));
@@ -523,6 +833,10 @@ namespace SkyEditor.NdsToolkit.Subtypes
                 if (virtualFileSystem != null && virtualFileSystem.FileExists(virtualPath))
                 {
                     return virtualFileSystem.ReadAllBytes(virtualPath);
+                }
+                else if (IsToolkitMetadataPath(fixedPath) && rom.Header != null && rom.RawData != null)
+                {
+                    return BuildToolkitMetadata().ToJsonBytes();
                 }
                 else
                 {

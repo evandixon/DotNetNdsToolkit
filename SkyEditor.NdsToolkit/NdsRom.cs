@@ -232,19 +232,20 @@ namespace SkyEditor.NdsToolkit
                 var currentItem = item;
                 var currentTask = Task.Run(() =>
                 {
-                    var dest = Path.Combine(targetDir, currentItem.TrimStart('/'));
-                    var destDirectoryName = Path.GetDirectoryName(dest);
+                    var dest = (targetDir.TrimEnd('/', '\\') + "/" + currentItem.TrimStart('/')).Replace('\\', '/');
+                    var lastSlash = dest.LastIndexOf('/');
+                    var destDirectoryName = lastSlash > 0 ? dest.Substring(0, lastSlash) : "/";
                     if (string.IsNullOrEmpty(destDirectoryName))
                     {
                         throw new InvalidOperationException($"Could not get directory name of file '{dest}'");
                     }
-                    if (!Directory.Exists(destDirectoryName))
+                    if (!provider.DirectoryExists(destDirectoryName))
                     {
                         lock (_unpackDirectoryCreateLock)
                         {
-                            if (!Directory.Exists(destDirectoryName))
+                            if (!provider.DirectoryExists(destDirectoryName))
                             {
-                                Directory.CreateDirectory(destDirectoryName);
+                                provider.CreateDirectory(destDirectoryName);
                             }
                         }
                     }
@@ -332,15 +333,20 @@ namespace SkyEditor.NdsToolkit
             }, 0, overlay7Raw.Length - 1, 32);
 
             // - Nitrofs
-            var overlay9Max = overlay9.Keys.Count > 0 ? overlay9.Keys.Max() : 0;
-            var overlay7Max = overlay7.Keys.Count > 0 ? overlay7.Keys.Max() : 0;
-            var files = FileSystem.GetFiles($"/{FileSystem.EffectiveDataPath}", "*", false);
+            var toolkitMetadata = LoadToolkitMetadata();
+            var originalFntOrder = await LoadOriginalFntOrderAsync().ConfigureAwait(false);
+            var originalFat = LoadOriginalFat();
+            var maxOverlayFileId = Math.Max(
+                overlay9Alloc.Keys.Count > 0 ? overlay9Alloc.Keys.Max() : -1,
+                overlay7Alloc.Keys.Count > 0 ? overlay7Alloc.Keys.Max() : -1);
+            var firstNitroFileId = maxOverlayFileId + 1;
+            var files = OrderNitroFsFiles(FileSystem.GetFiles($"/{FileSystem.EffectiveDataPath}", "*", false), originalFntOrder);
             var filesRead = 0;
             var filesFor = new AsyncFor();
             await filesFor.RunFor(i =>
             {
                 var data = FileSystem.ReadAllBytes(files[i]);
-                var fileID = i + overlay9Max + overlay7Max + 1; // File ID is 1 greater than highest index in overlay9 and overlay7
+                var fileID = i + firstNitroFileId;
                 filesAlloc[fileID] = data;
                 fileNames[files[i]] = fileID;
 
@@ -352,7 +358,7 @@ namespace SkyEditor.NdsToolkit
 
             }, 0, files.Length - 1);
             // - FNT
-            var fntSection = EncodeFNT($"/{FileSystem.EffectiveDataPath}", fileNames);
+            var fntSection = EncodeFNT($"/{FileSystem.EffectiveDataPath}", fileNames, originalFntOrder);
             if (progressReportToken != null)
             {
                 progressReportToken.Progress = 0.50f;
@@ -378,17 +384,21 @@ namespace SkyEditor.NdsToolkit
             // Cartridge size = 128KB * (2 ^ DeviceCapacity)
             // Log Base 2 (Cartridge size / 128KB) = DeviceCapacity
             var deviceCapacity = (byte)Math.Ceiling(Math.Log(Math.Ceiling((double)totalFileSize / (128 * 1024)), 2));
-            header.DeviceCapacity = deviceCapacity;
+            header.DeviceCapacity = Math.Max(header.DeviceCapacity, deviceCapacity);
 
-            var newData = new BinaryFile(new byte[(long)(Math.Pow(2, deviceCapacity) * 128 * 1024)]);
+            var newData = new BinaryFile(new byte[(long)(Math.Pow(2, header.DeviceCapacity) * 128 * 1024)]);
 
             // Header: always at 0x00
             // Note: Will rewrite header later to fix file references
             await newData.WriteAsync(0, headerData.ReadArray());
+            if (FileSystem.FileExists($"/{NdsFileSystem.HeaderExtraFilename}"))
+            {
+                await newData.WriteAsync(NdsHeader.HeaderLength, FileSystem.ReadAllBytes($"/{NdsFileSystem.HeaderExtraFilename}"));
+            }
 
-            // ARM9 Binary: always at 0x4000
-            header.Arm9RomOffset = 0x4000;
-            if (BitConverter.ToUInt32(arm9Bin, arm9Bin.Length - 5) == 0xDEC00621)
+            // ARM9 Binary: always at 0x4000 (or HeaderLength + HeaderPaddingLength)
+            header.Arm9RomOffset = NdsHeader.HeaderLength + toolkitMetadata.HeaderPaddingLength;
+            if (arm9Bin.Length >= 0xC && BitConverter.ToUInt32(arm9Bin, arm9Bin.Length - 0xC) == 0xDEC00621)
             {
                 header.Arm9Size = arm9Bin.Length - 0xC;
             }
@@ -398,7 +408,7 @@ namespace SkyEditor.NdsToolkit
             }
             var arm9End = header.Arm9RomOffset + arm9Bin.Length;
             await newData.WriteAsync(header.Arm9RomOffset, arm9Bin);
-            nextFileOffset = arm9End + await WritePadding(newData, arm9End, arm9Bin.Length);
+            nextFileOffset = arm9End + await WritePadding(newData, arm9End, arm9Bin.Length, blockSize: toolkitMetadata.SectionAlignment, paddingByte: toolkitMetadata.SectionPadding);
 
             // ARM9 Overlay Table
             // - Write the table
@@ -412,12 +422,13 @@ namespace SkyEditor.NdsToolkit
             }
             header.FileArm9OverlaySize = overlay9Length;
             var overlay9End = header.FileArm9OverlayOffset + overlay9Length;
-            nextFileOffset = overlay9End + await WritePadding(newData, overlay9End, overlay9Length);
+            nextFileOffset = overlay9End + await WritePadding(newData, overlay9End, overlay9Length, blockSize: toolkitMetadata.SectionAlignment, paddingByte: toolkitMetadata.SectionPadding);
 
             // - Write ARM9 Overlay Files
             if (overlay9Alloc.Any())
             {
-                nextFileOffset = await WriteFATFiles(newData, overlay9Alloc, 0, nextFileOffset, fat);
+                var overlay9WriteOrder = GetOverlayWriteOrder(overlay9Raw, overlay9Alloc);
+                nextFileOffset = await WriteFATFiles(newData, overlay9Alloc, 0, nextFileOffset, fat, overlay9WriteOrder, toolkitMetadata.OverlayPadding, blockSize: toolkitMetadata.OverlayAlignment, padLastFile: true, lastFileBlockSize: 0x200, lastFilePaddingByte: toolkitMetadata.LastOverlayPadding);
             }
             else
             {
@@ -429,7 +440,7 @@ namespace SkyEditor.NdsToolkit
             header.Arm7Size = arm7Bin.Length;
             var arm7End = header.Arm7RomOffset + arm7Bin.Length;
             await newData.WriteAsync(header.Arm7RomOffset, arm7Bin);
-            nextFileOffset = arm7End + await WritePadding(newData, arm7End, arm7Bin.Length);
+            nextFileOffset = arm7End + await WritePadding(newData, arm7End, arm7Bin.Length, blockSize: toolkitMetadata.SectionAlignment, paddingByte: toolkitMetadata.PostArm7Padding ?? toolkitMetadata.SectionPadding);
 
             // ARM7 Overlay Table
             // - Write the table
@@ -446,7 +457,8 @@ namespace SkyEditor.NdsToolkit
             // - Write ARM7 Overlay Files
             if (overlay7Alloc.Any())
             {
-                nextFileOffset = await WriteFATFiles(newData, overlay7Alloc, overlay7Alloc.Keys.Min(), nextFileOffset, fat);
+                var overlay7WriteOrder = GetOverlayWriteOrder(overlay7Raw, overlay7Alloc);
+                nextFileOffset = await WriteFATFiles(newData, overlay7Alloc, overlay7Alloc.Keys.Min(), nextFileOffset, fat, overlay7WriteOrder, toolkitMetadata.OverlayPadding, blockSize: toolkitMetadata.OverlayAlignment, padLastFile: true);
             }
             else
             {
@@ -458,26 +470,43 @@ namespace SkyEditor.NdsToolkit
             var fntData = fntSection.ToArray();
             header.FilenameTableSize = fntData.Length;
             await newData.WriteAsync(nextFileOffset, fntData);
-            nextFileOffset += fntSection.Count + await WritePadding(newData, nextFileOffset + fntSection.Count, fntSection.Count);
+            nextFileOffset += fntSection.Count + await WritePadding(newData, nextFileOffset + fntSection.Count, fntSection.Count, blockSize: toolkitMetadata.SectionAlignment, paddingByte: toolkitMetadata.SectionPadding);
 
             // Write dummy fat, since it's still being made
             // -- Calculate total fat size (fat already contains overlays, just need to add nitrofs files)
             header.FileAllocationTableSize = fat.Count + filesAlloc.Keys.Count * 8;
             header.FileAllocationTableOffset = nextFileOffset;
             await newData.WriteAsync(header.FileAllocationTableOffset, new byte[header.FileAllocationTableSize]);
-            nextFileOffset += header.FileAllocationTableSize + await WritePadding(newData, header.FileAllocationTableOffset, header.FileAllocationTableSize);
+            nextFileOffset += header.FileAllocationTableSize + await WritePadding(newData, header.FileAllocationTableOffset + header.FileAllocationTableSize, header.FileAllocationTableSize, blockSize: 0x200, paddingByte: toolkitMetadata.SectionPadding);
 
             // Write banner            
             header.IconOffset = nextFileOffset;
             await newData.WriteAsync(header.IconOffset, banner);
-            nextFileOffset += header.IconLength + await WritePadding(newData, header.IconOffset + header.IconLength, header.IconLength);
+            int bannerPadLength;
+            if (FileSystem.FileExists($"/{NdsFileSystem.BannerExtraFilename}"))
+            {
+                var bannerExtra = FileSystem.ReadAllBytes($"/{NdsFileSystem.BannerExtraFilename}");
+                await newData.WriteAsync(header.IconOffset + header.IconLength, bannerExtra);
+                bannerPadLength = bannerExtra.Length;
+            }
+            else if (toolkitMetadata.BannerPaddingLength >= 0)
+            {
+                bannerPadLength = toolkitMetadata.BannerPaddingLength;
+                await WriteFixedLengthPadding(newData, header.IconOffset + header.IconLength, bannerPadLength, toolkitMetadata.FilePadding);
+            }
+            else
+            {
+                bannerPadLength = await WritePadding(newData, header.IconOffset + header.IconLength, header.IconLength, paddingByte: toolkitMetadata.FilePadding);
+            }
+            nextFileOffset += header.IconLength + bannerPadLength;
 
             // Write Files
             if (filesAlloc.Any())
             {
                 var totalWriteFiles = filesAlloc.Count;
                 var writtenFiles = 0;
-                nextFileOffset = await WriteFATFiles(newData, filesAlloc, filesAlloc.Keys.Min(), nextFileOffset, fat, () =>
+                var fileWriteOrder = GetNitroFsWriteOrder(filesAlloc.Keys, originalFat);
+                nextFileOffset = await WriteFATFiles(newData, filesAlloc, filesAlloc.Keys.Min(), nextFileOffset, fat, fileWriteOrder, toolkitMetadata.FilePadding, blockSize: toolkitMetadata.FileAlignment, padLastFile: false, onFileWritten: () =>
                 {
                     if (progressReportToken != null && totalWriteFiles > 0)
                     {
@@ -499,7 +528,30 @@ namespace SkyEditor.NdsToolkit
                 progressReportToken.Message = "Writing ROM file...";
             }
 
-            provider.WriteAllBytes(filename, await newData.ReadArrayAsync());
+            var outputLength = nextFileOffset;
+            if (FileSystem.FileExists($"/{NdsFileSystem.TrailingDataFilename}"))
+            {
+                var trailingData = FileSystem.ReadAllBytes($"/{NdsFileSystem.TrailingDataFilename}");
+                await newData.WriteAsync(outputLength, trailingData);
+                outputLength += trailingData.Length;
+            }
+            else if (toolkitMetadata.IsTrimmed && toolkitMetadata.TrailingPaddingLength > 0)
+            {
+                await WriteFixedLengthPadding(newData, outputLength, toolkitMetadata.TrailingPaddingLength, toolkitMetadata.TrailingPaddingByte);
+                outputLength += toolkitMetadata.TrailingPaddingLength;
+            }
+
+            if (!toolkitMetadata.IsTrimmed)
+            {
+                var fullCartLength = (int)(Math.Pow(2, header.DeviceCapacity) * 128 * 1024);
+                if (fullCartLength > outputLength)
+                {
+                    await WriteFixedLengthPadding(newData, outputLength, fullCartLength - outputLength, toolkitMetadata.TrailingPaddingByte);
+                    outputLength = fullCartLength;
+                }
+            }
+
+            provider.WriteAllBytes(filename, await newData.ReadArrayAsync(0, outputLength));
 
             if (progressReportToken != null)
             {
@@ -677,15 +729,20 @@ namespace SkyEditor.NdsToolkit
                 throw new InvalidOperationException("ROM must have been loaded from file to parse FNT Table");
             }
 
+            return await ParseFNT(RawData, Header.FilenameTableOffset).ConfigureAwait(false);
+        }
+
+        private async Task<FilenameTable> ParseFNT(IReadOnlyBinaryDataAccessor data, int fntOffset)
+        {
             // Read the raw structures
-            var root = new DirectoryMainTable(await RawData.ReadArrayAsync(Header.FilenameTableOffset, 8));
+            var root = new DirectoryMainTable(await data.ReadArrayAsync(fntOffset, 8));
             var rootDirectories = new List<DirectoryMainTable>();
 
             // - In the root directory only, ParentDir means the number of directories
             for (int i = 1; i < root.ParentDir; i += 1)
             {
-                var offset = Header.FilenameTableOffset + i * 8;
-                rootDirectories.Add(new DirectoryMainTable(await RawData.ReadArrayAsync(offset, 8)));
+                var offset = fntOffset + i * 8;
+                rootDirectories.Add(new DirectoryMainTable(await data.ReadArrayAsync(offset, 8)));
             }
 
             // Build the filename table
@@ -693,38 +750,29 @@ namespace SkyEditor.NdsToolkit
             {
                 Name = "data"
             };
-            await BuildFNTFromROM(output, root, rootDirectories);
+            await BuildFNTFromROM(data, fntOffset, output, root, rootDirectories);
             return output;
         }
 
-        private async Task<List<FNTSubTable>> ReadFNTSubTable(uint rootSubTableOffset, ushort parentFileID)
+        private async Task<List<FNTSubTable>> ReadFNTSubTable(IReadOnlyBinaryDataAccessor data, int fntOffset, uint rootSubTableOffset, ushort parentFileID)
         {
-            if (Header == null)
-            {
-                throw new InvalidOperationException("Header must be loaded to parse FNT Sub Table");
-            }
-            if (RawData == null)
-            {
-                throw new InvalidOperationException("ROM must have been loaded from file to parse FNT Sub Table");
-            }
-
             var subTables = new List<FNTSubTable>();
-            var offset = rootSubTableOffset + Header.FilenameTableOffset;
-            var length = await RawData.ReadByteAsync(offset);
+            var offset = rootSubTableOffset + fntOffset;
+            var length = await data.ReadByteAsync(offset);
             while (length > 0)
             {
                 if (length > 128)
                 {
                     // Directory
-                    var name = await RawData.ReadNullTerminatedStringAsync(offset + 1, length & 0x7F, Encoding.ASCII);
-                    var subDirID = await RawData.ReadUInt16Async(offset + 1 + (length & 0x7F));
+                    var name = await data.ReadNullTerminatedStringAsync(offset + 1, length & 0x7F, Encoding.ASCII);
+                    var subDirID = await data.ReadUInt16Async(offset + 1 + (length & 0x7F));
                     subTables.Add(new FNTSubTable { Length = length, Name = name, SubDirectoryID = subDirID });
                     offset += (length & 0x7F) + 1 + 2;
                 }
                 else if (length < 128)
                 {
                     // File
-                    var name = await RawData.ReadNullTerminatedStringAsync(offset + 1, length, Encoding.ASCII);
+                    var name = await data.ReadNullTerminatedStringAsync(offset + 1, length, Encoding.ASCII);
                     subTables.Add(new FNTSubTable { Length = length, Name = name, ParentFileID = parentFileID });
                     parentFileID += 1;
                     offset += length + 1;
@@ -734,21 +782,21 @@ namespace SkyEditor.NdsToolkit
                     throw new FormatException($"Subtable length of 0x80 is not supported and likely invalid.  Root subtable offset: {rootSubTableOffset}");
                 }
 
-                length = await RawData.ReadByteAsync(offset);
+                length = await data.ReadByteAsync(offset);
             }
             return subTables;
         }
 
-        private async Task BuildFNTFromROM(FilenameTable parentFNT, DirectoryMainTable root, List<DirectoryMainTable> directories)
+        private async Task BuildFNTFromROM(IReadOnlyBinaryDataAccessor data, int fntOffset, FilenameTable parentFNT, DirectoryMainTable root, List<DirectoryMainTable> directories)
         {
-            foreach (var item in await ReadFNTSubTable(root.SubTableOffset, root.FirstSubTableFileID))
+            foreach (var item in await ReadFNTSubTable(data, fntOffset, root.SubTableOffset, root.FirstSubTableFileID))
             {
                 var child = new FilenameTable { Name = item.Name };
                 parentFNT.Children.Add(child);
                 if (item.Length > 128)
                 {
                     // Directory
-                    await BuildFNTFromROM(child, directories[(item.SubDirectoryID & 0x0FFF) - 1], directories);
+                    await BuildFNTFromROM(data, fntOffset, child, directories[(item.SubDirectoryID & 0x0FFF) - 1], directories);
                 }
                 else
                 {
@@ -762,8 +810,8 @@ namespace SkyEditor.NdsToolkit
         /// Builds a filename table from current files, including the shadow directory
         /// </summary>
         /// <param name="path">Path of the node from which to build the FNT</param>
-        /// <param name="filenames">Dicitonary matching paths to file indexes. </param>
-        private FilenameTable BuildCurrentFNTChild(string path, IDictionary<string, int> filenames, ref UInt16 directoryCount, ref int fileCount)
+        /// <param name="filenames">Dictionary matching paths to file indexes.</param>
+        private FilenameTable BuildCurrentFNTChild(string path, IDictionary<string, int> filenames, ref UInt16 directoryCount, ref int fileCount, FntOrderIndex? fntOrder = null)
         {
             var table = new FilenameTable
             {
@@ -779,18 +827,25 @@ namespace SkyEditor.NdsToolkit
             {
                 table.DirectoryID = (UInt16)(directoryCount | 0xF000);
                 directoryCount += 1;
-                foreach (var item in FileSystem.GetDirectories(path, true))
+                var subDirs = FileSystem.GetDirectories(path, true);
+                var subFiles = FileSystem.GetFiles(path, "*", true);
+                if (fntOrder != null && fntOrder.HasEntries)
                 {
-                    table.Children.Add(BuildCurrentFNTChild(item, filenames, ref directoryCount, ref fileCount));
+                    subDirs = subDirs.OrderBy(d => fntOrder.GetDirectoryOrderIndex(d)).ToArray();
+                    subFiles = subFiles.OrderBy(f => fntOrder.GetFileOrderIndex(f)).ToArray();
                 }
-                foreach (var item in FileSystem.GetFiles(path, "*", true))
+                foreach (var item in subDirs)
+                {
+                    table.Children.Add(BuildCurrentFNTChild(item, filenames, ref directoryCount, ref fileCount, fntOrder));
+                }
+                foreach (var item in subFiles)
                 {
                     var child = new FilenameTable
                     {
                         Name = Path.GetFileName(item),
                         FileIndex = filenames[item]
                     };
-                    
+
                     table.Children.Add(child);
                     fileCount += 1;
                 }
@@ -827,10 +882,15 @@ namespace SkyEditor.NdsToolkit
         /// </summary>
         protected List<byte> EncodeFNT(string path, IDictionary<string, int> filenames)
         {
+            return EncodeFNT(path, filenames, null);
+        }
+
+        private List<byte> EncodeFNT(string path, IDictionary<string, int> filenames, FntOrderIndex? fntOrder)
+        {
             // Generate the FNT
             UInt16 directoryCount = 0;
             int fileCount = 0;
-            var table = BuildCurrentFNTChild(path, filenames, ref directoryCount, ref fileCount);
+            var table = BuildCurrentFNTChild(path, filenames, ref directoryCount, ref fileCount, fntOrder);
 
             // Encode the FNT
             var numberTablesWritten = 0;
@@ -911,7 +971,7 @@ namespace SkyEditor.NdsToolkit
         /// <param name="fileLength">Length of the file</param>
         /// <param name="blockSize">Length of the block</param>
         /// <returns>Size of the padding</returns>
-        private int CalculatePaddingSize(int fileLength, int blockSize = 0x200)
+        internal static int CalculatePaddingSize(int fileLength, int blockSize = 0x200)
         {
             int paddingLength = blockSize - (fileLength % blockSize);
             if (paddingLength == blockSize)
@@ -927,19 +987,32 @@ namespace SkyEditor.NdsToolkit
         /// <param name="index">The offset at which to write padding</param>
         /// <param name="fileLength">Length of the file to pad</param>
         /// <param name="blockSize">The current block size. Defaults to 0x200</param>
+        /// <param name="paddingByte">The byte value used for padding. Defaults to 0xFF</param>
         /// <returns>The length in bytes of the padding written</returns>
-        private async Task<int> WritePadding(IWriteOnlyBinaryDataAccessor data, long index, int fileLength, int blockSize = 0x200)
+        private async Task<int> WritePadding(IWriteOnlyBinaryDataAccessor data, long index, int fileLength, int blockSize = 0x200, byte paddingByte = 0xFF)
         {
-            var paddingLength = CalculatePaddingSize(fileLength, blockSize);
-            var padding = new byte[paddingLength];
-#if NET10_0_OR_GREATER
-            Array.Fill<byte>(padding, 0xFF);
-#else
-            for (int i = 0; i < paddingLength; i++)
+            var paddingLength = CalculatePaddingSize((int)index, blockSize);
+            return await WriteFixedLengthPadding(data, index, paddingLength, paddingByte).ConfigureAwait(false);
+        }
+
+        private static async Task<int> WriteFixedLengthPadding(IWriteOnlyBinaryDataAccessor data, long index, int paddingLength, byte paddingByte = 0xFF)
+        {
+            if (paddingLength <= 0)
             {
-                padding[i] = 0xFF;
+                return 0;
             }
+            var padding = new byte[paddingLength];
+            if (paddingByte != 0)
+            {
+#if NET10_0_OR_GREATER
+                Array.Fill<byte>(padding, paddingByte);
+#else
+                for (int i = 0; i < paddingLength; i++)
+                {
+                    padding[i] = paddingByte;
+                }
 #endif
+            }
             await data.WriteAsync(index, padding);
             return paddingLength;
         }
@@ -951,21 +1024,79 @@ namespace SkyEditor.NdsToolkit
         /// <param name="nextFileOffset">Offset to write the data to</param>
         /// <param name="fat">The raw file allocation table. This will be updated as files are written</param>
         /// <returns>The updated next file offset</returns>
-        private async Task<int> WriteFATFiles(IWriteOnlyBinaryDataAccessor data, ConcurrentDictionary<int, byte[]> filesAlloc, int fileIdStart, int nextFileOffset, List<byte> fat, Action? onFileWritten = null)
+        private async Task<int> WriteFATFiles(
+            IWriteOnlyBinaryDataAccessor data,
+            ConcurrentDictionary<int, byte[]> filesAlloc,
+            int fileIdStart,
+            int nextFileOffset,
+            List<byte> fat,
+            IReadOnlyList<int>? writeOrder = null,
+            byte paddingByte = 0xFF,
+            int blockSize = 0x200,
+            bool padLastFile = true,
+            int? lastFileBlockSize = null,
+            byte? lastFilePaddingByte = null,
+            Action? onFileWritten = null)
         {
-            for (int i = fileIdStart; i <= filesAlloc.Keys.Max(); i += 1)
+            var maxFileId = filesAlloc.Keys.Max();
+            var orderedIds = new List<int>(filesAlloc.Count);
+            if (writeOrder != null)
             {
-                if (filesAlloc.ContainsKey(i))
+                var seen = new HashSet<int>();
+                foreach (var id in writeOrder)
                 {
-                    var fileData = filesAlloc[i];
+                    if (filesAlloc.ContainsKey(id) && seen.Add(id))
+                    {
+                        orderedIds.Add(id);
+                    }
+                }
+                for (int i = fileIdStart; i <= maxFileId; i += 1)
+                {
+                    if (filesAlloc.ContainsKey(i) && seen.Add(i))
+                    {
+                        orderedIds.Add(i);
+                    }
+                }
+            }
+            else
+            {
+                for (int i = fileIdStart; i <= maxFileId; i += 1)
+                {
+                    if (filesAlloc.ContainsKey(i))
+                    {
+                        orderedIds.Add(i);
+                    }
+                }
+            }
 
-                    await data.WriteAsync(nextFileOffset, fileData); // Write data
-                    var paddingLength = await WritePadding(data, nextFileOffset + fileData.Length, fileData.Length);
+            var writtenRanges = new Dictionary<int, (int Start, int End)>(orderedIds.Count);
+            for (int idx = 0; idx < orderedIds.Count; idx += 1)
+            {
+                var id = orderedIds[idx];
+                var fileData = filesAlloc[id];
 
-                    fat.AddRange(BitConverter.GetBytes(nextFileOffset)); // File start index
-                    fat.AddRange(BitConverter.GetBytes(nextFileOffset + fileData.Length)); // File end index
-                    nextFileOffset += fileData.Length + paddingLength;
-                    onFileWritten?.Invoke();
+                await data.WriteAsync(nextFileOffset, fileData);
+                var startOffset = nextFileOffset;
+                var endOffset = nextFileOffset + fileData.Length;
+                writtenRanges[id] = (startOffset, endOffset);
+
+                var isLast = idx == orderedIds.Count - 1;
+                var effectiveBlockSize = isLast && lastFileBlockSize.HasValue ? lastFileBlockSize.Value : blockSize;
+                var effectivePaddingByte = isLast && lastFilePaddingByte.HasValue ? lastFilePaddingByte.Value : paddingByte;
+                var paddingLength = (!isLast || padLastFile)
+                    ? await WritePadding(data, endOffset, fileData.Length, blockSize: effectiveBlockSize, paddingByte: effectivePaddingByte)
+                    : 0;
+
+                nextFileOffset = endOffset + paddingLength;
+                onFileWritten?.Invoke();
+            }
+
+            for (int i = fileIdStart; i <= maxFileId; i += 1)
+            {
+                if (writtenRanges.TryGetValue(i, out var range))
+                {
+                    fat.AddRange(BitConverter.GetBytes(range.Start));
+                    fat.AddRange(BitConverter.GetBytes(range.End));
                 }
                 else
                 {
@@ -973,6 +1104,157 @@ namespace SkyEditor.NdsToolkit
                 }
             }
             return nextFileOffset;
+        }
+
+        private NdsToolkitMetadata LoadToolkitMetadata()
+        {
+            var metadataPath = $"/{NdsFileSystem.ToolkitMetadataFilename}";
+            if (!FileSystem.FileExists(metadataPath))
+            {
+                return new NdsToolkitMetadata();
+            }
+
+            return NdsToolkitMetadata.FromJsonBytes(FileSystem.ReadAllBytes(metadataPath));
+        }
+
+        private async Task<FntOrderIndex?> LoadOriginalFntOrderAsync()
+        {
+            var fntPath = $"/{NdsFileSystem.FntFilename}";
+            if (!FileSystem.FileExists(fntPath))
+            {
+                return null;
+            }
+
+            using var fntData = new BinaryFile(FileSystem.ReadAllBytes(fntPath));
+            var fntTable = await ParseFNT(fntData, 0).ConfigureAwait(false);
+            var orderIndex = new FntOrderIndex();
+            CollectFntOrder(fntTable, "/" + FileSystem.EffectiveDataPath, orderIndex);
+            return orderIndex;
+        }
+
+        private static void CollectFntOrder(FilenameTable node, string currentPath, FntOrderIndex orderIndex)
+        {
+            foreach (var child in node.Children)
+            {
+                var childPath = currentPath + "/" + child.Name;
+                if (child.IsDirectory)
+                {
+                    orderIndex.AddDirectory(childPath);
+                    CollectFntOrder(child, childPath, orderIndex);
+                }
+                else
+                {
+                    orderIndex.AddFile(childPath);
+                }
+            }
+        }
+
+        private List<FileAllocationEntry>? LoadOriginalFat()
+        {
+            var fatPath = $"/{NdsFileSystem.FatFilename}";
+            if (!FileSystem.FileExists(fatPath))
+            {
+                return null;
+            }
+
+            var fatBytes = FileSystem.ReadAllBytes(fatPath);
+            var entries = new List<FileAllocationEntry>(fatBytes.Length / 8);
+            for (int i = 0; i + 7 < fatBytes.Length; i += 8)
+            {
+                entries.Add(new FileAllocationEntry(BitConverter.ToInt32(fatBytes, i), BitConverter.ToInt32(fatBytes, i + 4)));
+            }
+            return entries;
+        }
+
+        private static string[] OrderNitroFsFiles(string[] files, FntOrderIndex? fntOrder)
+        {
+            if (fntOrder == null || !fntOrder.HasEntries)
+            {
+                return files;
+            }
+
+            return files
+                .Select((path, originalIndex) => (Path: path, OrderIndex: fntOrder.GetFileOrderIndex(path), OriginalIndex: originalIndex))
+                .OrderBy(x => x.OrderIndex)
+                .ThenBy(x => x.OriginalIndex)
+                .Select(x => x.Path)
+                .ToArray();
+        }
+
+        private static List<int> GetOverlayWriteOrder(byte[] overlayTableRaw, ConcurrentDictionary<int, byte[]> alloc)
+        {
+            var order = new List<int>(overlayTableRaw.Length / 32);
+            for (int i = 0; i < overlayTableRaw.Length; i += 32)
+            {
+                var entry = new OverlayTableEntry(overlayTableRaw, i);
+                if (alloc.ContainsKey(entry.FileID))
+                {
+                    order.Add(entry.FileID);
+                }
+            }
+            return order;
+        }
+
+        private static List<int>? GetNitroFsWriteOrder(IEnumerable<int> fileIds, List<FileAllocationEntry>? originalFat)
+        {
+            if (originalFat == null || originalFat.Count == 0)
+            {
+                return null;
+            }
+
+            return fileIds
+                .OrderBy(id => id < originalFat.Count ? originalFat[id].Offset : int.MaxValue)
+                .ThenBy(id => id < originalFat.Count ? originalFat[id].Length : int.MaxValue)
+                .ThenBy(id => id)
+                .ToList();
+        }
+
+        private sealed class FntOrderIndex
+        {
+            private int _nextIndex;
+            private readonly Dictionary<string, int> _fileIndexMap = new Dictionary<string, int>(StringComparer.Ordinal);
+            private readonly Dictionary<string, int> _dirIndexMap = new Dictionary<string, int>(StringComparer.Ordinal);
+
+            public bool HasEntries => _nextIndex > 0;
+
+            public void AddDirectory(string dirPath)
+            {
+                if (!_dirIndexMap.ContainsKey(dirPath))
+                {
+                    _dirIndexMap[dirPath] = _nextIndex++;
+                }
+            }
+
+            public void AddFile(string filePath)
+            {
+                var index = _nextIndex++;
+                if (!_fileIndexMap.ContainsKey(filePath))
+                {
+                    _fileIndexMap[filePath] = index;
+                }
+
+                // Ensure ancestor directories have an order even if empty/new
+                var slash = filePath.LastIndexOf('/');
+                while (slash > 0)
+                {
+                    var dir = filePath.Substring(0, slash);
+                    if (!_dirIndexMap.ContainsKey(dir))
+                    {
+                        _dirIndexMap[dir] = index;
+                    }
+                    slash = dir.LastIndexOf('/');
+                }
+            }
+
+            public int GetFileOrderIndex(string path)
+            {
+                return _fileIndexMap.TryGetValue(path, out var index) ? index : int.MaxValue;
+            }
+
+            public int GetDirectoryOrderIndex(string dirPath)
+            {
+                return _dirIndexMap.TryGetValue(dirPath, out var index) ? index : int.MaxValue;
+            }
         }
 
         public virtual void Dispose()
