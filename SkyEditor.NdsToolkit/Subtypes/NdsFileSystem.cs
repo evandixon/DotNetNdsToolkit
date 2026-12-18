@@ -12,15 +12,21 @@ namespace SkyEditor.NdsToolkit.Subtypes
 {
     public class NdsFileSystem : IFileSystem, IDisposable
     {
-        public NdsFileSystem(NdsRom rom, string virtualPath, IFileSystem virtualFileSystem, bool disposeVirtualPath)
+        public NdsFileSystem(NdsRom rom, string virtualPath, IFileSystem virtualFileSystem, bool disposeVirtualPath, NdsRomOptions? options = null)
         {
             this.rom = rom ?? throw new ArgumentNullException(nameof(rom));
             this.virtualPath = virtualPath ?? throw new ArgumentNullException(nameof(virtualPath));
             this.virtualFileSystem = virtualFileSystem ?? throw new ArgumentNullException(nameof(virtualFileSystem));
             this.disposeVirtualPath = disposeVirtualPath;
+            this.options = options ?? rom.Options;
         }
 
         protected readonly NdsRom rom;
+
+        /// <summary>
+        /// Options controlling how the ROM file system is exposed.
+        /// </summary>
+        protected readonly NdsRomOptions options;
 
         /// <summary>
         /// The I/O provider used for the virtual file system (aka the staging area used to store changes that have not been saved)
@@ -46,7 +52,15 @@ namespace SkyEditor.NdsToolkit.Subtypes
         /// Path where the NitroFS files live. Useful when compatibility with external ROM extractors is needed.
         /// Leave this alone if you're using exclusively this library.
         /// </summary>
-        public string DataPath { get; set; } = "data";
+        public string? DataPath { get; set; }
+
+        internal string EffectiveDataPath => DataPath ?? options.DataPath;
+
+        internal int GetOverlayNumber(OverlayTableEntry entry) => options.OverlayNumbering switch
+        {
+            OverlayNumbering.FileId => entry.FileID,
+            _ => entry.OverlayID
+        };
 
         public string WorkingDirectory
         {
@@ -141,35 +155,9 @@ namespace SkyEditor.NdsToolkit.Subtypes
             switch (partLower)
             {
                 case "overlay":
-                    int index;
-                    if (int.TryParse(parts[1].ToLower().Substring(8, 4), out index))
-                    {
-                        OverlayTableEntry entry = rom.Arm9OverlayTable.FirstOrDefault(x => x.FileID == index);
-                        if (entry != default)
-                        {
-                            return rom.FAT[entry.FileID];
-                        }
-                        else
-                        {
-                            return null;
-                        }
-                    }
-                    break;
+                    return GetOverlayFATEntry(parts, rom.Arm9OverlayTable);
                 case "overlay7":
-                    int index7;
-                    if (int.TryParse(parts[1].ToLower().Substring(8, 4), out index7))
-                    {
-                        OverlayTableEntry entry = rom.Arm7OverlayTable.FirstOrDefault(x => x.FileID == index7);
-                        if (entry != default)
-                        {
-                            return rom.FAT[entry.FileID];
-                        }
-                        else
-                        {
-                            return null;
-                        }
-                    }
-                    break;
+                    return GetOverlayFATEntry(parts, rom.Arm7OverlayTable);
                 case "arm7.bin":
                     return new FileAllocationEntry(rom.Header.Arm7RomOffset, rom.Header.Arm7RomOffset + rom.Header.Arm7Size);
                 case "arm9.bin":
@@ -190,7 +178,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
                 case "y9.bin":
                     return new FileAllocationEntry(rom.Header.FileArm9OverlayOffset, rom.Header.FileArm9OverlayOffset + rom.Header.FileArm9OverlaySize);
                 default:
-                    if (partLower == DataPath)
+                    if (parts[0].Equals(EffectiveDataPath, StringComparison.CurrentCultureIgnoreCase))
                     {
                         var currentEntry = rom.FNT;
                         for (int i = 1; i < parts.Length; i += 1)
@@ -205,6 +193,19 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     break;
             }
 
+            return null;
+        }
+
+        private FileAllocationEntry? GetOverlayFATEntry(string[] parts, IReadOnlyList<OverlayTableEntry> overlayTable)
+        {
+            if (parts.Length > 1 && parts[1].Length >= 12 && int.TryParse(parts[1].Substring(8, 4), out int index))
+            {
+                OverlayTableEntry entry = overlayTable.FirstOrDefault(x => GetOverlayNumber(x) == index);
+                if (entry != default)
+                {
+                    return rom.FAT[entry.FileID];
+                }
+            }
             return null;
         }
 
@@ -246,7 +247,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     case "overlay7":
                         return true;
                     default:
-                        return parts[0].Equals(DataPath, StringComparison.CurrentCultureIgnoreCase);
+                        return parts[0].Equals(EffectiveDataPath, StringComparison.CurrentCultureIgnoreCase);
                 }
             }
             else if (parts.Length == 0)
@@ -255,7 +256,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
             }
             else
             {
-                if (parts[0].ToLower() == DataPath)
+                if (parts[0].Equals(EffectiveDataPath, StringComparison.CurrentCultureIgnoreCase))
                 {
                     var currentEntry = rom.FNT;
                     for (int i = 1; i < parts.Length; i += 1)
@@ -333,14 +334,14 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     {
                         output.AddRange(this.GetFiles("/overlay", searchPattern, topDirectoryOnly));
                         output.AddRange(this.GetFiles("/overlay7", searchPattern, topDirectoryOnly));
-                        output.AddRange(this.GetFiles("/" + DataPath, searchPattern, topDirectoryOnly));
+                        output.AddRange(this.GetFiles("/" + EffectiveDataPath, searchPattern, topDirectoryOnly));
                     }
                     return output.ToArray();
                 case "overlay":
                     // Original files
                     for (int i = 0; i < rom.Arm9OverlayTable.Count; i += 1)
                     {
-                        var overlayPath = $"/overlay/overlay_{rom.Arm9OverlayTable[i].FileID.ToString().PadLeft(4, '0')}.bin";
+                        var overlayPath = $"/overlay/overlay_{GetOverlayNumber(rom.Arm9OverlayTable[i]).ToString().PadLeft(4, '0')}.bin";
                         if (searchPatternRegex.IsMatch(Path.GetFileName(overlayPath)))
                         {
                             if (!BlacklistedPaths.Contains(overlayPath))
@@ -371,7 +372,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     // Original files
                     for (int i = 0; i < rom.Arm7OverlayTable.Count; i += 1)
                     {
-                        var overlayPath = $"/overlay7/overlay_{rom.Arm7OverlayTable[i].FileID.ToString().PadLeft(4, '0')}.bin";
+                        var overlayPath = $"/overlay7/overlay_{GetOverlayNumber(rom.Arm7OverlayTable[i]).ToString().PadLeft(4, '0')}.bin";
                         if (searchPatternRegex.IsMatch(Path.GetFileName(overlayPath)))
                         {
                             if (!BlacklistedPaths.Contains(overlayPath))
@@ -399,12 +400,12 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     }
                     return output.ToArray();
                 default:
-                    if (parts[0].ToLower() == DataPath)
+                    if (parts[0].Equals(EffectiveDataPath, StringComparison.CurrentCultureIgnoreCase))
                     {
                         // Get the desired directory
                         var currentEntry = rom.FNT;
                         var pathBase = new StringBuilder();
-                        pathBase.Append("/" + DataPath);
+                        pathBase.Append("/" + EffectiveDataPath);
                         for (int i = 1; i < parts.Length; i += 1)
                         {
                             var partLower = parts[i].ToLower();
@@ -455,7 +456,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
             switch (parts[0].ToLower())
             {
                 case "":
-                    output.Add("/" + DataPath);
+                    output.Add("/" + EffectiveDataPath);
                     output.Add("/overlay");
                     output.Add("/overlay7");
                     break;
@@ -464,7 +465,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     // Overlays have no child directories
                     break;
                 default:
-                    if (parts[0].ToLower() == DataPath)
+                    if (parts[0].Equals(EffectiveDataPath, StringComparison.CurrentCultureIgnoreCase))
                     {
                         var currentEntry = rom.FNT;
                         for (int i = 1; i < parts.Length; i += 1)
