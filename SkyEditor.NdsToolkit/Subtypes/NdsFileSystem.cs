@@ -12,9 +12,16 @@ namespace SkyEditor.NdsToolkit.Subtypes
     {
         internal const string FntFilename = "fnt.bin";
         internal const string FatFilename = "fat.bin";
+        internal const string Arm9iFilename = "arm9i.bin";
+        internal const string Arm9iExtraFilename = "arm9i_extra.bin";
+        internal const string Arm7iFilename = "arm7i.bin";
+        internal const string TwlAreaHeaderFilename = "twl_area_header.bin";
+        internal const string DsiSectorHashtableFilename = "dsi_sector_hashtable.bin";
+        internal const string DsiBlockHashtableFilename = "dsi_block_hashtable.bin";
         internal const string HeaderExtraFilename = "header_extra.bin";
         internal const string BannerExtraFilename = "banner_extra.bin";
         internal const string TrailingDataFilename = "trailingdata.bin";
+        internal const string SaveDataFilename = "savedata.bin";
         internal const string ToolkitMetadataFilename = "SkyEditor.NdsToolkit.json";
 
         public NdsFileSystem(NdsRom rom, string virtualPath, IFileSystem virtualFileSystem, bool disposeVirtualPath, NdsRomOptions? options = null)
@@ -175,13 +182,49 @@ namespace SkyEditor.NdsToolkit.Subtypes
                         return new FileAllocationEntry(rom.Header.Arm9RomOffset, rom.Header.Arm9RomOffset + rom.Header.Arm9Size);
                     }
                 case "header.bin":
-                    return new FileAllocationEntry(0, 0x200);
+                    return new FileAllocationEntry(0, rom.Header.IsDsi ? NdsHeader.DsiHeaderLength : NdsHeader.HeaderLength);
                 case "banner.bin":
                     return new FileAllocationEntry(rom.Header.IconOffset, rom.Header.IconOffset + rom.Header.IconLength);
                 case "y7.bin":
                     return new FileAllocationEntry(rom.Header.FileArm7OverlayOffset, rom.Header.FileArm7OverlayOffset + rom.Header.FileArm7OverlaySize);
                 case "y9.bin":
                     return new FileAllocationEntry(rom.Header.FileArm9OverlayOffset, rom.Header.FileArm9OverlayOffset + rom.Header.FileArm9OverlaySize);
+                case Arm9iFilename:
+                    if (rom.Header.IsDsi && rom.Header.Arm9iRomOffset > 0 && rom.Header.Arm9iSize > 0 && (long)rom.Header.Arm9iRomOffset + rom.Header.Arm9iSize <= rom.RawData.Length)
+                    {
+                        return new FileAllocationEntry(rom.Header.Arm9iRomOffset, rom.Header.Arm9iRomOffset + rom.Header.Arm9iSize);
+                    }
+                    return null;
+                case Arm9iExtraFilename:
+                    if (HasArm9iExtra())
+                    {
+                        return new FileAllocationEntry(rom.Header.Arm9iRomOffset + rom.Header.Arm9iSize, rom.Header.Arm7iRomOffset);
+                    }
+                    return null;
+                case Arm7iFilename:
+                    if (rom.Header.IsDsi && rom.Header.Arm7iRomOffset > 0 && rom.Header.Arm7iSize > 0 && (long)rom.Header.Arm7iRomOffset + rom.Header.Arm7iSize <= rom.RawData.Length)
+                    {
+                        return new FileAllocationEntry(rom.Header.Arm7iRomOffset, rom.Header.Arm7iRomOffset + rom.Header.Arm7iSize);
+                    }
+                    return null;
+                case TwlAreaHeaderFilename:
+                    if (HasTwlAreaHeader())
+                    {
+                        return new FileAllocationEntry(rom.Header.Arm9iRomOffset - 0x3000, rom.Header.Arm9iRomOffset);
+                    }
+                    return null;
+                case DsiSectorHashtableFilename:
+                    if (rom.Header.IsDsi && rom.Header.DigestSectorHashtableOffset > 0 && rom.Header.DigestSectorHashtableSize > 0 && (long)rom.Header.DigestSectorHashtableOffset + rom.Header.DigestSectorHashtableSize <= rom.RawData.Length)
+                    {
+                        return new FileAllocationEntry(rom.Header.DigestSectorHashtableOffset, rom.Header.DigestSectorHashtableOffset + rom.Header.DigestSectorHashtableSize);
+                    }
+                    return null;
+                case DsiBlockHashtableFilename:
+                    if (rom.Header.IsDsi && rom.Header.DigestBlockHashtableOffset > 0 && rom.Header.DigestBlockHashtableSize > 0 && (long)rom.Header.DigestBlockHashtableOffset + rom.Header.DigestBlockHashtableSize <= rom.RawData.Length)
+                    {
+                        return new FileAllocationEntry(rom.Header.DigestBlockHashtableOffset, rom.Header.DigestBlockHashtableOffset + rom.Header.DigestBlockHashtableSize);
+                    }
+                    return null;
                 case FntFilename:
                     return new FileAllocationEntry(rom.Header.FilenameTableOffset, rom.Header.FilenameTableOffset + rom.Header.FilenameTableSize);
                 case FatFilename:
@@ -204,6 +247,13 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     if (trailingRange.HasValue)
                     {
                         return new FileAllocationEntry(trailingRange.Value.Offset, trailingRange.Value.Offset + trailingRange.Value.Length);
+                    }
+                    return null;
+                case SaveDataFilename:
+                    var saveDataRange = GetSaveDataRange();
+                    if (saveDataRange.HasValue)
+                    {
+                        return new FileAllocationEntry(saveDataRange.Value.Offset, saveDataRange.Value.Offset + saveDataRange.Value.Length);
                     }
                     return null;
                 default:
@@ -252,25 +302,38 @@ namespace SkyEditor.NdsToolkit.Subtypes
                 bannerPadLength = nextNitroFile.Offset - bannerEnd;
             }
 
-            var maxFatEnd = rom.FAT.Select(x => (long)x.EndAddress).DefaultIfEmpty(0).Max();
+            var dataEnd = GetRomDataEndOffset(header);
             var expectedCartSize = (long)(Math.Pow(2, header.DeviceCapacity) * 128 * 1024);
-            var isTrimmed = rawData.Length < expectedCartSize || rawData.Length <= maxFatEnd;
-            var trailingPaddingByte = !isTrimmed && rawData.Length > 0 ? rawData.ReadByte(rawData.Length - 1) : (byte)0xFF;
+            var isTrimmed = rawData.Length < expectedCartSize || rawData.Length <= dataEnd;
+            var trailingPaddingByte = (byte)0xFF;
             var trailingPaddingLength = 0;
 
-            if (rawData.Length > maxFatEnd && maxFatEnd > 0 && isTrimmed)
+            if (rawData.Length > dataEnd && dataEnd > 0)
             {
-                var extraLen = (int)(rawData.Length - maxFatEnd);
-                if (extraLen <= 4096)
+                if (isTrimmed)
                 {
-                    var extraBytes = rawData.ReadArray(maxFatEnd, extraLen);
-                    if (extraBytes.All(b => b == extraBytes[0]))
+                    var extraLen = (int)(rawData.Length - dataEnd);
+                    if (extraLen <= 4096)
                     {
-                        trailingPaddingLength = extraLen;
-                        trailingPaddingByte = extraBytes[0];
+                        var extraBytes = rawData.ReadArray(dataEnd, extraLen);
+                        if (extraBytes.All(b => b == extraBytes[0]))
+                        {
+                            trailingPaddingLength = extraLen;
+                            trailingPaddingByte = extraBytes[0];
+                        }
+                    }
+                }
+                else
+                {
+                    var lastByte = rawData.ReadByte(rawData.Length - 1);
+                    if (lastByte == 0xFF || lastByte == 0x00)
+                    {
+                        trailingPaddingByte = lastByte;
                     }
                 }
             }
+
+            var baseHeaderLen = header.IsDsi ? NdsHeader.DsiHeaderLength : NdsHeader.HeaderLength;
 
             return new NdsToolkitMetadata
             {
@@ -282,7 +345,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
                 SectionAlignment = sectionAlignment,
                 OverlayAlignment = overlayAlignment,
                 FileAlignment = fileAlignment,
-                HeaderPaddingLength = Math.Max(0, header.Arm9RomOffset - NdsHeader.HeaderLength),
+                HeaderPaddingLength = Math.Max(0, header.Arm9RomOffset - baseHeaderLen),
                 BannerPaddingLength = bannerPadLength,
                 IsTrimmed = isTrimmed,
                 TrailingPaddingByte = trailingPaddingByte,
@@ -290,9 +353,48 @@ namespace SkyEditor.NdsToolkit.Subtypes
             };
         }
 
-        private (int Offset, int Length)? GetTrailingDataRange()
+        private long GetRomDataEndOffset(NdsHeader header)
         {
-            if (rom.Header == null || rom.RawData == null)
+            var rawData = rom.RawData!;
+            var dataEnd = rom.FAT.Select(x => (long)x.EndAddress).DefaultIfEmpty(0).Max();
+
+            if (header.IsDsi)
+            {
+                if (header.DigestBlockHashtableOffset > 0 && header.DigestBlockHashtableSize > 0)
+                {
+                    var blkEnd = (long)header.DigestBlockHashtableOffset + header.DigestBlockHashtableSize;
+                    var paddedBlkEnd = blkEnd + NdsRom.CalculatePaddingSize((int)blkEnd);
+                    if (paddedBlkEnd <= rawData.Length && paddedBlkEnd > dataEnd)
+                    {
+                        dataEnd = paddedBlkEnd;
+                    }
+                }
+
+                if (header.Arm9iRomOffset > 0 && header.Arm9iSize > 0)
+                {
+                    var arm9iEnd = (long)header.Arm9iRomOffset + header.Arm9iSize;
+                    if (arm9iEnd <= rawData.Length && arm9iEnd > dataEnd)
+                    {
+                        dataEnd = arm9iEnd;
+                    }
+                }
+
+                if (header.Arm7iRomOffset > 0 && header.Arm7iSize > 0)
+                {
+                    var arm7iEnd = (long)header.Arm7iRomOffset + header.Arm7iSize;
+                    if (arm7iEnd <= rawData.Length && arm7iEnd > dataEnd)
+                    {
+                        dataEnd = arm7iEnd;
+                    }
+                }
+            }
+
+            return dataEnd;
+        }
+
+        private (int Offset, int Length)? GetSaveDataRange()
+        {
+            if (rom.Header == null || rom.RawData == null || rom.Header.IsDsi || rom.Header.NandStartOfRwArea == 0)
             {
                 return null;
             }
@@ -306,28 +408,95 @@ namespace SkyEditor.NdsToolkit.Subtypes
             }
 
             var expectedCartSize = (long)(Math.Pow(2, header.DeviceCapacity) * 128 * 1024);
-            var isTrimmed = rawData.Length < expectedCartSize || rawData.Length <= maxFatEnd;
+            if (rawData.Length < expectedCartSize)
+            {
+                return null;
+            }
+
+            var trailingPaddingByte = rawData.ReadByte(rawData.Length - 1);
+            const int chunkSize = 65536;
+            long lastNonPad = -1;
+
+            for (long pos = maxFatEnd; pos < rawData.Length; pos += chunkSize)
+            {
+                var len = (int)Math.Min(chunkSize, rawData.Length - pos);
+                var chunk = rawData.ReadArray(pos, len);
+                for (int i = len - 1; i >= 0; i -= 1)
+                {
+                    if (chunk[i] != trailingPaddingByte)
+                    {
+                        lastNonPad = pos + i;
+                        break;
+                    }
+                }
+            }
+
+            if (lastNonPad >= maxFatEnd && lastNonPad + 1 <= int.MaxValue)
+            {
+                return ((int)maxFatEnd, (int)(lastNonPad - maxFatEnd + 1));
+            }
+
+            return null;
+        }
+
+        private (int Offset, int Length)? GetTrailingDataRange()
+        {
+            if (rom.Header == null || rom.RawData == null)
+            {
+                return null;
+            }
+
+            var header = rom.Header;
+            var rawData = rom.RawData;
+            if (!header.IsDsi && header.NandStartOfRwArea > 0)
+            {
+                return null;
+            }
+
+            var dataEnd = GetRomDataEndOffset(header);
+            if (rawData.Length <= dataEnd || dataEnd <= 0 || dataEnd > int.MaxValue)
+            {
+                return null;
+            }
+
+            var expectedCartSize = (long)(Math.Pow(2, header.DeviceCapacity) * 128 * 1024);
+            var isTrimmed = rawData.Length < expectedCartSize;
             if (isTrimmed)
             {
-                var extraLen = (int)(rawData.Length - maxFatEnd);
+                var extraLen = (int)(rawData.Length - dataEnd);
                 if (extraLen <= 4096)
                 {
-                    var extraBytes = rawData.ReadArray(maxFatEnd, extraLen);
+                    var extraBytes = rawData.ReadArray(dataEnd, extraLen);
                     if (!extraBytes.All(b => b == extraBytes[0]))
                     {
-                        return ((int)maxFatEnd, extraLen);
+                        return ((int)dataEnd, extraLen);
                     }
                 }
                 return null;
             }
 
-            var trailingPaddingByte = rawData.ReadByte(rawData.Length - 1);
-            var probeLen = (int)Math.Min(4096, rawData.Length - maxFatEnd);
-            var probeBytes = rawData.ReadArray(maxFatEnd, probeLen);
-            var lastNonPad = Array.FindLastIndex(probeBytes, b => b != trailingPaddingByte);
-            if (lastNonPad >= 0 && lastNonPad < probeLen - 1)
+            var lastByte = rawData.ReadByte(rawData.Length - 1);
+            var padByte = (lastByte == 0xFF || lastByte == 0x00) ? lastByte : (byte)0xFF;
+            const int chunkSize = 65536;
+            long lastNonPad = -1;
+
+            for (long pos = dataEnd; pos < rawData.Length; pos += chunkSize)
             {
-                return ((int)maxFatEnd, lastNonPad + 1);
+                var len = (int)Math.Min(chunkSize, rawData.Length - pos);
+                var chunk = rawData.ReadArray(pos, len);
+                for (int i = len - 1; i >= 0; i -= 1)
+                {
+                    if (chunk[i] != padByte)
+                    {
+                        lastNonPad = pos + i;
+                        break;
+                    }
+                }
+            }
+
+            if (lastNonPad >= dataEnd && lastNonPad + 1 <= int.MaxValue)
+            {
+                return ((int)dataEnd, (int)(lastNonPad - dataEnd + 1));
             }
 
             return null;
@@ -453,15 +622,56 @@ namespace SkyEditor.NdsToolkit.Subtypes
             return fallback;
         }
 
-        private bool HasNonZeroHeaderExtra()
+        private bool HasArm9iExtra()
         {
-            if (rom.Header == null || rom.RawData == null || rom.Header.Arm9RomOffset <= NdsHeader.HeaderLength)
+            if (rom.Header == null || rom.RawData == null || !rom.Header.IsDsi)
             {
                 return false;
             }
 
-            var extraLen = rom.Header.Arm9RomOffset - NdsHeader.HeaderLength;
-            var extraBytes = rom.RawData.ReadArray(NdsHeader.HeaderLength, extraLen);
+            var arm9iEnd = rom.Header.Arm9iRomOffset + rom.Header.Arm9iSize;
+            var arm7iOff = rom.Header.Arm7iRomOffset;
+            if (rom.Header.Arm9iRomOffset <= 0 || arm7iOff <= arm9iEnd || arm7iOff > rom.RawData.Length)
+            {
+                return false;
+            }
+
+            var bytes = rom.RawData.ReadArray(arm9iEnd, arm7iOff - arm9iEnd);
+            return bytes.Any(b => b != 0xFF);
+        }
+
+        private bool HasTwlAreaHeader()
+        {
+            if (rom.Header == null || rom.RawData == null || !rom.Header.IsDsi)
+            {
+                return false;
+            }
+
+            var arm9iOff = rom.Header.Arm9iRomOffset;
+            if (arm9iOff < 0x3000 || arm9iOff > rom.RawData.Length)
+            {
+                return false;
+            }
+
+            var bytes = rom.RawData.ReadArray(arm9iOff - 0x3000, 0x3000);
+            return bytes.Any(b => b != 0xFF);
+        }
+
+        private bool HasNonZeroHeaderExtra()
+        {
+            if (rom.Header == null || rom.RawData == null)
+            {
+                return false;
+            }
+
+            var baseHeaderLen = rom.Header.IsDsi ? NdsHeader.DsiHeaderLength : NdsHeader.HeaderLength;
+            if (rom.Header.Arm9RomOffset <= baseHeaderLen)
+            {
+                return false;
+            }
+
+            var extraLen = rom.Header.Arm9RomOffset - baseHeaderLen;
+            var extraBytes = rom.RawData.ReadArray(baseHeaderLen, extraLen);
             return extraBytes.Any(b => b != 0);
         }
 
@@ -639,6 +849,34 @@ namespace SkyEditor.NdsToolkit.Subtypes
                     if (GetTrailingDataRange().HasValue)
                     {
                         output.Add("/" + TrailingDataFilename);
+                    }
+                    if (GetSaveDataRange().HasValue)
+                    {
+                        output.Add("/" + SaveDataFilename);
+                    }
+                    if (GetFATEntry("/" + Arm9iFilename).HasValue)
+                    {
+                        output.Add("/" + Arm9iFilename);
+                    }
+                    if (HasArm9iExtra())
+                    {
+                        output.Add("/" + Arm9iExtraFilename);
+                    }
+                    if (GetFATEntry("/" + Arm7iFilename).HasValue)
+                    {
+                        output.Add("/" + Arm7iFilename);
+                    }
+                    if (HasTwlAreaHeader())
+                    {
+                        output.Add("/" + TwlAreaHeaderFilename);
+                    }
+                    if (GetFATEntry("/" + DsiSectorHashtableFilename).HasValue)
+                    {
+                        output.Add("/" + DsiSectorHashtableFilename);
+                    }
+                    if (GetFATEntry("/" + DsiBlockHashtableFilename).HasValue)
+                    {
+                        output.Add("/" + DsiBlockHashtableFilename);
                     }
                     if (!topDirectoryOnly)
                     {

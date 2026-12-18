@@ -390,14 +390,15 @@ namespace SkyEditor.NdsToolkit
 
             // Header: always at 0x00
             // Note: Will rewrite header later to fix file references
-            await newData.WriteAsync(0, headerData.ReadArray());
+            var headerBytes = headerData.ReadArray();
+            await newData.WriteAsync(0, headerBytes);
             if (FileSystem.FileExists($"/{NdsFileSystem.HeaderExtraFilename}"))
             {
-                await newData.WriteAsync(NdsHeader.HeaderLength, FileSystem.ReadAllBytes($"/{NdsFileSystem.HeaderExtraFilename}"));
+                await newData.WriteAsync(headerBytes.Length, FileSystem.ReadAllBytes($"/{NdsFileSystem.HeaderExtraFilename}"));
             }
 
             // ARM9 Binary: always at 0x4000 (or HeaderLength + HeaderPaddingLength)
-            header.Arm9RomOffset = NdsHeader.HeaderLength + toolkitMetadata.HeaderPaddingLength;
+            header.Arm9RomOffset = headerBytes.Length + toolkitMetadata.HeaderPaddingLength;
             if (arm9Bin.Length >= 0xC && BitConverter.ToUInt32(arm9Bin, arm9Bin.Length - 0xC) == 0xDEC00621)
             {
                 header.Arm9Size = arm9Bin.Length - 0xC;
@@ -435,12 +436,14 @@ namespace SkyEditor.NdsToolkit
                 header.FileArm9OverlayOffset = 0;
             }
 
+            var postArm7SectionPadding = toolkitMetadata.PostArm7Padding ?? toolkitMetadata.SectionPadding;
+
             // ARM7 Binary
             header.Arm7RomOffset = nextFileOffset;
             header.Arm7Size = arm7Bin.Length;
             var arm7End = header.Arm7RomOffset + arm7Bin.Length;
             await newData.WriteAsync(header.Arm7RomOffset, arm7Bin);
-            nextFileOffset = arm7End + await WritePadding(newData, arm7End, arm7Bin.Length, blockSize: toolkitMetadata.SectionAlignment, paddingByte: toolkitMetadata.PostArm7Padding ?? toolkitMetadata.SectionPadding);
+            nextFileOffset = arm7End + await WritePadding(newData, arm7End, arm7Bin.Length, blockSize: toolkitMetadata.SectionAlignment, paddingByte: postArm7SectionPadding);
 
             // ARM7 Overlay Table
             // - Write the table
@@ -470,14 +473,14 @@ namespace SkyEditor.NdsToolkit
             var fntData = fntSection.ToArray();
             header.FilenameTableSize = fntData.Length;
             await newData.WriteAsync(nextFileOffset, fntData);
-            nextFileOffset += fntSection.Count + await WritePadding(newData, nextFileOffset + fntSection.Count, fntSection.Count, blockSize: toolkitMetadata.SectionAlignment, paddingByte: toolkitMetadata.SectionPadding);
+            nextFileOffset += fntSection.Count + await WritePadding(newData, nextFileOffset + fntSection.Count, fntSection.Count, blockSize: toolkitMetadata.SectionAlignment, paddingByte: postArm7SectionPadding);
 
             // Write dummy fat, since it's still being made
             // -- Calculate total fat size (fat already contains overlays, just need to add nitrofs files)
             header.FileAllocationTableSize = fat.Count + filesAlloc.Keys.Count * 8;
             header.FileAllocationTableOffset = nextFileOffset;
             await newData.WriteAsync(header.FileAllocationTableOffset, new byte[header.FileAllocationTableSize]);
-            nextFileOffset += header.FileAllocationTableSize + await WritePadding(newData, header.FileAllocationTableOffset + header.FileAllocationTableSize, header.FileAllocationTableSize, blockSize: 0x200, paddingByte: toolkitMetadata.SectionPadding);
+            nextFileOffset += header.FileAllocationTableSize + await WritePadding(newData, header.FileAllocationTableOffset + header.FileAllocationTableSize, header.FileAllocationTableSize, blockSize: 0x200, paddingByte: postArm7SectionPadding);
 
             // Write banner            
             header.IconOffset = nextFileOffset;
@@ -529,6 +532,71 @@ namespace SkyEditor.NdsToolkit
             }
 
             var outputLength = nextFileOffset;
+            if (header.IsDsi && FileSystem.FileExists($"/{NdsFileSystem.DsiSectorHashtableFilename}"))
+            {
+                outputLength += await WritePadding(newData, outputLength, outputLength, blockSize: 0x400, paddingByte: toolkitMetadata.FilePadding);
+                var sectorHash = FileSystem.ReadAllBytes($"/{NdsFileSystem.DsiSectorHashtableFilename}");
+                await newData.WriteAsync(outputLength, sectorHash);
+                outputLength += sectorHash.Length;
+                outputLength += await WritePadding(newData, outputLength, outputLength, paddingByte: toolkitMetadata.FilePadding);
+
+                if (FileSystem.FileExists($"/{NdsFileSystem.DsiBlockHashtableFilename}"))
+                {
+                    var blockHash = FileSystem.ReadAllBytes($"/{NdsFileSystem.DsiBlockHashtableFilename}");
+                    await newData.WriteAsync(outputLength, blockHash);
+                    outputLength += blockHash.Length;
+                    outputLength += await WritePadding(newData, outputLength, outputLength, paddingByte: toolkitMetadata.FilePadding);
+                }
+            }
+
+            if (FileSystem.FileExists($"/{NdsFileSystem.SaveDataFilename}"))
+            {
+                var saveData = FileSystem.ReadAllBytes($"/{NdsFileSystem.SaveDataFilename}");
+                await newData.WriteAsync(outputLength, saveData);
+                outputLength += saveData.Length;
+            }
+
+            // Write DSi TWL region (arm9i, arm7i, twl_area_header) if present
+            if (header.IsDsi && header.Arm9iRomOffset > 0 && FileSystem.FileExists($"/{NdsFileSystem.Arm9iFilename}"))
+            {
+                var twlStart = header.Arm9iRomOffset >= 0x3000 ? header.Arm9iRomOffset - 0x3000 : header.Arm9iRomOffset;
+                if (twlStart > outputLength)
+                {
+                    await WriteFixedLengthPadding(newData, outputLength, twlStart - outputLength, toolkitMetadata.FilePadding);
+                    outputLength = twlStart;
+                }
+
+                if (FileSystem.FileExists($"/{NdsFileSystem.TwlAreaHeaderFilename}") && header.Arm9iRomOffset >= 0x3000)
+                {
+                    var twlHeader = FileSystem.ReadAllBytes($"/{NdsFileSystem.TwlAreaHeaderFilename}");
+                    await newData.WriteAsync(header.Arm9iRomOffset - 0x3000, twlHeader);
+                }
+
+                var arm9i = FileSystem.ReadAllBytes($"/{NdsFileSystem.Arm9iFilename}");
+                await newData.WriteAsync(header.Arm9iRomOffset, arm9i);
+                var twlEnd = header.Arm9iRomOffset + arm9i.Length;
+
+                if (header.Arm7iRomOffset > 0 && FileSystem.FileExists($"/{NdsFileSystem.Arm7iFilename}"))
+                {
+                    if (FileSystem.FileExists($"/{NdsFileSystem.Arm9iExtraFilename}"))
+                    {
+                        await newData.WriteAsync(twlEnd, FileSystem.ReadAllBytes($"/{NdsFileSystem.Arm9iExtraFilename}"));
+                    }
+                    else if (header.Arm7iRomOffset > twlEnd)
+                    {
+                        await WriteFixedLengthPadding(newData, twlEnd, header.Arm7iRomOffset - twlEnd, toolkitMetadata.FilePadding);
+                    }
+                    var arm7i = FileSystem.ReadAllBytes($"/{NdsFileSystem.Arm7iFilename}");
+                    await newData.WriteAsync(header.Arm7iRomOffset, arm7i);
+                    twlEnd = Math.Max(twlEnd, header.Arm7iRomOffset + arm7i.Length);
+                }
+
+                if (twlEnd > outputLength)
+                {
+                    outputLength = twlEnd;
+                }
+            }
+
             if (FileSystem.FileExists($"/{NdsFileSystem.TrailingDataFilename}"))
             {
                 var trailingData = FileSystem.ReadAllBytes($"/{NdsFileSystem.TrailingDataFilename}");
@@ -637,7 +705,7 @@ namespace SkyEditor.NdsToolkit
                 throw new InvalidOperationException("ROM must have been loaded from file to load its header");
             }
 
-            Header = new NdsHeader(RawData.Slice(0, 512));
+            Header = new NdsHeader(RawData.Slice(0, (int)Math.Min(RawData.Length, NdsHeader.DsiHeaderLength)));
 
             var loadingTasks = new List<Task>();
 

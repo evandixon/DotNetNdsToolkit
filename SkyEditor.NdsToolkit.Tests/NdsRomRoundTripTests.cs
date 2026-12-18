@@ -36,11 +36,6 @@ namespace SkyEditor.NdsToolkit.Tests
             var unpackDir = "/unpacked";
             using (var rom = await NdsRom.LoadFromFile(romPath))
             {
-                // Per GBATEK (NDS Cartridge Header 012h): 00h=NDS, 02h=NDS+DSi, 03h=DSi
-                if (rom.Header!.UnitCode != 0)
-                {
-                    Assert.Inconclusive($"Skipping DSi / DSi-enhanced ROM (UnitCode=0x{rom.Header.UnitCode:X2})");
-                }
                 await rom.Unpack(unpackDir, memFs);
             }
 

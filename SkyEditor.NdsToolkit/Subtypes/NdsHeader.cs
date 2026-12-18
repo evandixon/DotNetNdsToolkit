@@ -10,6 +10,7 @@ namespace SkyEditor.NdsToolkit.Subtypes
     public class NdsHeader
     {
         public const int HeaderLength = 512;
+        public const int DsiHeaderLength = 0x1000;
 
         public NdsHeader(IReadOnlyBinaryDataAccessor data)
         {
@@ -460,10 +461,68 @@ namespace SkyEditor.NdsToolkit.Subtypes
             }
         }
 
+        public bool IsDsi => (UnitCode & 0x02) != 0;
+
+        public int Arm9iRomOffset
+        {
+            get => reader.ReadInt32(0x1C0);
+            set
+            {
+                if (writer == null) throw new InvalidOperationException("This header was not initialized with a data writer.");
+                writer.WriteInt32(0x1C0, value);
+            }
+        }
+
+        public int Arm9iSize
+        {
+            get => reader.ReadInt32(0x1CC);
+            set
+            {
+                if (writer == null) throw new InvalidOperationException("This header was not initialized with a data writer.");
+                writer.WriteInt32(0x1CC, value);
+            }
+        }
+
+        public int Arm7iRomOffset
+        {
+            get => reader.ReadInt32(0x1D0);
+            set
+            {
+                if (writer == null) throw new InvalidOperationException("This header was not initialized with a data writer.");
+                writer.WriteInt32(0x1D0, value);
+            }
+        }
+
+        public int Arm7iSize
+        {
+            get => reader.ReadInt32(0x1DC);
+            set
+            {
+                if (writer == null) throw new InvalidOperationException("This header was not initialized with a data writer.");
+                writer.WriteInt32(0x1DC, value);
+            }
+        }
+
+        public ushort NandEndOfRomArea => reader.Length >= 0x96 ? reader.ReadUInt16(0x94) : (ushort)0;
+        public ushort NandStartOfRwArea => reader.Length >= 0x98 ? reader.ReadUInt16(0x96) : (ushort)0;
+
+        public int DigestSectorHashtableOffset => reader.Length >= 0x1F4 ? reader.ReadInt32(0x1F0) : 0;
+        public int DigestSectorHashtableSize => reader.Length >= 0x1F8 ? reader.ReadInt32(0x1F4) : 0;
+        public int DigestBlockHashtableOffset => reader.Length >= 0x1FC ? reader.ReadInt32(0x1F8) : 0;
+        public int DigestBlockHashtableSize => reader.Length >= 0x200 ? reader.ReadInt32(0x1FC) : 0;
+
         public int IconLength
         {
             get
             {
+                if (IsDsi && reader.Length >= 0x20C)
+                {
+                    var dsiIconLength = reader.ReadInt32(0x208);
+                    if (dsiIconLength > 0)
+                    {
+                        return dsiIconLength;
+                    }
+                }
                 return 0x840;
             }
         }
